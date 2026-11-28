@@ -43,6 +43,14 @@ final class NativeShowWorkspace: NSView, NativeListSource {
     private let secondKey = "presentationPagesWidth"
     private var showButton: NSButton!
     private var hideButton: NSButton!
+    /// Скільки вставлених звуків і роликів грає — самоперевірці.
+    var playingMediaCount: Int { player?.playingMediaCount ?? 0 }
+    /// Показ презентації з переходами, анімацією й медіа (лише для презентацій).
+    private var player: PresentationPlayer?
+    /// Страницу меняет стрелка «назад»: слайд тогда встаёт собранным и без перехода.
+    private var steppingBack = false
+    private var effectsBox: NSButton?
+    private var autoBox: NSButton?
 
     private init(kind: ShowModel.Kind) {
         model = ShowModel(kind: kind)
@@ -64,6 +72,12 @@ final class NativeShowWorkspace: NSView, NativeListSource {
     func attach(state: AppState) {
         guard self.state == nil else { return }
         self.state = state
+        if model.kind == .presentation {
+            let player = PresentationPlayer(media: state.media)
+            // Автоперехід слайда за його таймером — те саме, що клацання «далі».
+            player.onAdvanceRequest = { [weak self] in _ = self?.step(by: 1) }
+            self.player = player
+        }
         list.source = self
         // Строка колонки страниц — это страница выбранной колоды, а не
         // сквозной номер: пересчёт в одном месте.
@@ -276,7 +290,15 @@ final class NativeShowWorkspace: NSView, NativeListSource {
     /// Стрелки листают показ — так же, как стихи в Библии.
     @discardableResult
     func step(by delta: Int, live: Bool = true) -> Bool {
+        // Клацання спершу з'їдає крок анімації слайда, що стоїть у залі, і лише потім веде на інший слайд.
+        if live, let player, PresentationPlayer.effectsEnabled, state?.media.still != nil,
+           delta > 0 ? player.advance() : (delta < 0 ? player.retreat() : false) {
+            refresh()
+            return true
+        }
         guard model.step(by: delta) else { return false }
+        steppingBack = delta < 0
+        defer { steppingBack = false }
         syncLists()
         refresh()
         // Пока показ идёт в зале, листание меняет и то, что видят люди.
@@ -381,6 +403,36 @@ final class NativeShowWorkspace: NSView, NativeListSource {
             toolbar.addArrangedSubview(item)
         }
         applySlideshowCaption()
+
+        // Ефекти презентації: переходи, анімація, звук і відео. Власник: усе «само» має видимий вимикач.
+        if model.kind == .presentation {
+            let effects = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleEffects))
+            effects.state = PresentationPlayer.effectsEnabled ? .on : .off
+            let auto = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleAutoAdvance))
+            auto.state = PresentationPlayer.autoAdvanceEnabled ? .on : .off
+            effectsBox = effects
+            autoBox = auto
+            toolbar.addArrangedSubview(effects)
+            toolbar.addArrangedSubview(auto)
+            applyEffectCaptions()
+        }
+    }
+
+    private func applyEffectCaptions() {
+        effectsBox?.title = OurWords.t("Эффекты")
+        effectsBox?.toolTip = OurWords.t("Переходы, анимация объектов, звук и видео из презентации. Выключено — слайды показываются неподвижными страницами.")
+        autoBox?.title = OurWords.t("Автопереход")
+        autoBox?.toolTip = OurWords.t("Листать слайды сами, когда в презентации задано время показа")
+    }
+
+    @objc private func toggleEffects() {
+        let on = effectsBox?.state == .on
+        UserDefaults.standard.set(on, forKey: PresentationPlayer.effectsKey)
+        if !on { player?.stop() }
+    }
+
+    @objc private func toggleAutoAdvance() {
+        UserDefaults.standard.set(autoBox?.state == .on, forKey: PresentationPlayer.autoAdvanceKey)
     }
 
     // MARK: - Слайд-шоу
@@ -457,6 +509,7 @@ final class NativeShowWorkspace: NSView, NativeListSource {
         // Підказка слайд-шоу теж мовою, що зараз обрана: раніше вона
         // лишалася тією, що була при побудові.
         if showTimeButton != nil { applySlideshowCaption() }
+        applyEffectCaptions()
         needsLayout = true
     }
 
@@ -555,13 +608,22 @@ final class NativeShowWorkspace: NSView, NativeListSource {
         let mark = model.currentPageMark
         if !isStillInHall(mark) { SlideFocus.shared.dropForNewPage() }
         Self.shownPageMark = mark
-        state.media.showStill(image, title: model.currentTitle)
+        if let player, PresentationPlayer.effectsEnabled, let index = model.index,
+           let reference = model.presentationSlide(at: index),
+           PresentationPlayer.wantsPlayback(reference.document.slides[reference.slide]) {
+            player.present(document: reference.document, slideIndex: reference.slide,
+                           title: model.currentTitle, fromBack: steppingBack)
+        } else {
+            player?.stop()
+            state.media.showStill(image, title: model.currentTitle)
+        }
         // Показ в зале включаем так же, как для стиха: одной кнопкой.
         if !state.isLive { state.isLive = true }
         refresh()
     }
 
     @objc private func hide() {
+        player?.stop()
         state?.media.showStill(nil)
         refresh()
     }

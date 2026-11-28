@@ -116,7 +116,8 @@ public sealed class MediaEngine : IDisposable
     /// Відкрити файл чи потік. audio — окрема звукова доріжка (ролики YouTube: картинка й
     /// звук окремо, LibVLC грає їх разом, перемотка спільна); userAgent/referer — заголовки
     /// HTTP, з якими yt-dlp питав адресу (без них сервер YouTube відповідає 403).
-    public void Open(string target, bool stream, string? audio = null, string? userAgent = null, string? referer = null)
+    public void Open(string target, bool stream, string? audio = null, string? userAgent = null, string? referer = null,
+                     IEnumerable<string>? options = null)
     {
         _generation++;
         _media?.Dispose();
@@ -124,6 +125,8 @@ public sealed class MediaEngine : IDisposable
         if (userAgent != null) _media.AddOption(":http-user-agent=" + userAgent);
         if (referer != null) _media.AddOption(":http-referrer=" + referer);
         if (audio != null) _media.AddSlave(MediaSlaveType.Audio, 4, audio);
+        // Свої параметри файла: початок і кінець (`:start-time=`, `:stop-time=`) — вставлені в слайд звук і ролик.
+        if (options != null) foreach (var option in options) _media.AddOption(option);
         _player.Media = _media;
         _player.Play();
     }
@@ -131,9 +134,12 @@ public sealed class MediaEngine : IDisposable
     public void Close()
     {
         _generation++;
-        // Stop у LibVLC чекає на свої потоки — не з головного, щоб вікно не завмирало.
+        // Stop у LibVLC чекає на свої потоки — не з головного, щоб вікно не завмирало. Під замком і лише поки
+        // програвач не звільнено: звук чи ролик слайда закривається (Stop тут) і одразу звільняється (Dispose
+        // теж у фоні) — без черги Stop ішов по вже звільненому програвачу, і Windows закривала програму
+        // (0xC0000005 у LibVLCMediaPlayerStop, ВМ Windows 11, 29.11).
         var player = _player;
-        ThreadPool.QueueUserWorkItem(_ => { try { player.Stop(); } catch { } });
+        ThreadPool.QueueUserWorkItem(_ => { lock (_native) { if (_released) return; try { player.Stop(); } catch { } } });
         _frames.Clear();
     }
 
@@ -226,11 +232,20 @@ public sealed class MediaEngine : IDisposable
 
     void Display(IntPtr opaque, IntPtr picture) => _frames.Publish(picture.ToInt32());
 
+    /// Stop і звільнення програвача LibVLC — по черзі (див. Close).
+    readonly object _native = new();
+    bool _released;
+
     public void Dispose()
     {
         _generation++;
-        try { _player.Stop(); } catch { }
-        _player.Dispose();
-        _media?.Dispose();
+        lock (_native)
+        {
+            if (_released) return;
+            _released = true;
+            try { _player.Stop(); } catch { }
+            _player.Dispose();
+            _media?.Dispose();
+        }
     }
 }

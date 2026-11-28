@@ -462,7 +462,7 @@ extension Diagnostics {
 
         let file = folder.appendingPathComponent("проба.pptx")
         do {
-            try zip(fixtureParts()).write(to: file)
+            try makeZip(fixtureParts()).write(to: file)
         } catch {
             return [Check(area: "Показ", name: "Пробна презентація зібралася",
                           status: .failed, detail: "\(error)")]
@@ -766,7 +766,7 @@ extension Diagnostics {
     }
 
     /// Сборка архива ZIP из частей — ровно то, что умеет читать наш читатель.
-    private static func zip(_ parts: [(name: String, data: Data, deflate: Bool)]) -> Data {
+    static func makeZip(_ parts: [(name: String, data: Data, deflate: Bool)]) -> Data {
         var file = Data()
         var directory = Data()
 

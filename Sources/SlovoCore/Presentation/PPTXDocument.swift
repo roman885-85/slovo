@@ -29,6 +29,25 @@ public final class PPTXDocument {
     public struct Slide {
         public var background: Fill
         public var shapes: [Shape]
+        /// Як слайд змінює попередній (`<p:transition>`).
+        public var transition: PPTXTransition = .cut
+        /// Анімація об'єктів у слайді (`<p:timing>`).
+        public var timeline: PPTXTimeline = .empty
+    }
+
+    /// Вставлений звук чи ролик: де лежать байти й як грати.
+    public struct Media {
+        public enum Kind { case video, audio }
+        public var kind: Kind
+        /// Ім'я частини архіву з даними (`ppt/media/media1.mp4`); `nil` — зовнішнє посилання.
+        public var part: String?
+        /// Зовнішній файл чи адреса (`TargetMode="External"`), якщо даних у файлі немає.
+        public var link: String?
+        /// Обрізка в секундах (`p14:trim`).
+        public var trimStart = 0.0
+        public var trimEnd: Double?
+        public var fadeIn = 0.0
+        public var fadeOut = 0.0
     }
 
     /// Дуотон текстури: темні пікселі → перший колір, світлі → другий.
@@ -72,6 +91,8 @@ public final class PPTXDocument {
     /// прямокутник, заокруглений прямокутник, овал і лінія.
     public enum Outline: String {
         case rectangle, roundedRectangle, ellipse, line
+        /// Своя форма з `Shape.points`: стрілки SmartArt, частки круга діаграми, ламані ліній і ліній сітки.
+        case polygon
     }
 
     /// Тінь — `<a:outerShdw>`: зсув і розмиття в частках висоти полотна,
@@ -128,6 +149,25 @@ public final class PPTXDocument {
         public var shadow: Shadow?
         /// Тінь тексту в ній.
         public var textShadow: Shadow?
+        /// Вставлений ролик (`videoFile`, `quickTimeFile`): без кадра-афіші малюємо темну плашку
+        /// зі знаком «грати», як PowerPoint.
+        public var isVideo: Bool = false
+        /// Номер фігури (`cNvPr id`) — на нього посилається анімація.
+        public var id: Int = 0
+        public var name: String = ""
+        /// Номери груп, у яких фігура стоїть (від зовнішньої до внутрішньої): ефект на групу діє й на неї.
+        public var ancestry: [Int] = []
+        /// Прикраса зі зразка чи розмітки: її номери з номерами слайда не пов'язані.
+        public var isDecoration = false
+        /// Вставлений звук чи ролик.
+        public var media: Media?
+        /// Поля тексту в частках ширини (ліве, праве) і висоти (верхнє, нижнє) полотна: `[ліве, верхнє, праве, нижнє]`.
+        /// `nil` — звичайні поля напису. Клітинки таблиць і блоки SmartArt мають свої.
+        public var insets: [Double]?
+        /// Вершини `outline == .polygon` у частках рамки фігури (0…1).
+        public var points: [CGPoint] = []
+        /// Замкнена ли ломана: частка круга — так, лінія ряду діаграми — ні (вона лише обводиться).
+        public var closed = true
     }
 
     public struct Paragraph {
@@ -162,7 +202,7 @@ public final class PPTXDocument {
 
     // MARK: - Стан
 
-    private let archive: ZipArchive.Reader
+    let archive: ZipArchive.Reader
     /// Розмір полотна в EMU — за ним усе переводиться в частки.
     public let canvasSize: CGSize
     /// Слайди в тому порядку, в якому вони йдуть у презентації.
@@ -228,10 +268,10 @@ public final class PPTXDocument {
     }
 
     /// Кольори теми: `schemeClr` посилається на них за іменем.
-    private var theme: [String: CGColor] = [:]
+    var theme: [String: CGColor] = [:]
     /// Шрифти теми: «+mj-lt» (заголовки) і «+mn-lt» (текст) — це не імена
     /// шрифтів, а посилання сюди.
-    private var themeFonts: (major: String?, minor: String?) = (nil, nil)
+    var themeFonts: (major: String?, minor: String?) = (nil, nil)
     /// Стилі тексту презентації за умовчанням (`defaultTextStyle`) — останнє,
     /// звідки напис бере кегль і колір, якщо ніхто ближчий їх не назвав.
     private var defaultTextStyle: XMLElement?
@@ -246,12 +286,36 @@ public final class PPTXDocument {
     /// (1…3; 0 — без ефекту).
     private var themeEffects: [Shadow?] = []
 
-    /// Картинка частини архіву — її просить малювання.
+    /// Картинка частини архіву — її просить малювання. Розкодовану тримаємо: анімація малює слайд
+    /// тридцять разів на секунду, і розкодовувати велику картинку щоразу — це секунди на кадр.
+    /// Завеликі стискаємо до 2560 точок по довшому боку — на екрані 1080 вона більшою не потрібна.
     public func image(part: String) -> CGImage? {
-        guard let bytes = try? archive.part(part), let data = bytes as CFData? else { return nil }
-        guard let source = CGImageSourceCreateWithData(data, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        archiveLock.lock()
+        defer { archiveLock.unlock() }
+        if let cached = imageCache[part] { return cached.image }
+        var decoded: CGImage?
+        if let bytes = try? archive.part(part), let data = bytes as CFData?,
+           let source = CGImageSourceCreateWithData(data, nil) {
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let longSide = max((properties?[kCGImagePropertyPixelWidth] as? Int) ?? 0,
+                               (properties?[kCGImagePropertyPixelHeight] as? Int) ?? 0)
+            if longSide > 2560 {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 2560,
+                ]
+                decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            }
+            if decoded == nil { decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) }
+        }
+        imageCache[part] = CachedImage(image: decoded)
+        return decoded
     }
+
+    private struct CachedImage { let image: CGImage? }
+    private var imageCache: [String: CachedImage] = [:]
+    private let archiveLock = NSLock()
 
     // MARK: - Розбір одного слайда
 
@@ -307,7 +371,33 @@ public final class PPTXDocument {
             collect(from: tree, into: &shapes, relations: relations, part: part,
                     layout: layout?.0, master: master?.0, transform: nil)
         }
-        return Slide(background: background, shapes: shapes)
+        var slide = Slide(background: background, shapes: shapes)
+        slide.transition = PPTXTransition.read(from: root)
+        slide.timeline = PPTXTimeline.read(from: root)
+        return slide
+    }
+
+    /// Дані вставленого звуку чи ролика — з архіву.
+    public func mediaData(part: String) -> Data? {
+        archiveLock.lock()
+        defer { archiveLock.unlock() }
+        return (try? archive.part(part)) ?? nil
+    }
+
+    /// Номер і ім'я фігури: `p:nvSpPr/p:cNvPr`, `p:nvPicPr/p:cNvPr`, `p:nvGrpSpPr/p:cNvPr`.
+    static func shapeID(of element: XMLElement) -> Int {
+        Int(properties(of: element)?.attribute(forName: "id")?.stringValue ?? "") ?? 0
+    }
+
+    static func shapeName(of element: XMLElement) -> String {
+        properties(of: element)?.attribute(forName: "name")?.stringValue ?? ""
+    }
+
+    static func properties(of element: XMLElement) -> XMLElement? {
+        for child in element.elements where child.local.hasPrefix("nv") {
+            if let found = child.child("cNvPr") { return found }
+        }
+        return nil
     }
 
     /// Перерахунок місця всередині групи.
@@ -316,7 +406,7 @@ public final class PPTXDocument {
     /// яких числах записано дітей, а `<a:off>` і `<a:ext>` — куди цю групу
     /// поставлено на слайді. Без перерахунку фігури з групи їдуть за край:
     /// їхні числа стосуються іншої сітки.
-    private struct GroupTransform {
+    struct GroupTransform {
         let childOrigin: CGPoint
         let childSize: CGSize
         let placedOrigin: CGPoint
@@ -337,7 +427,8 @@ public final class PPTXDocument {
     private func collect(from tree: XMLElement, into shapes: inout [Shape],
                          relations: [String: String], part: String,
                          layout: XMLElement?, master: XMLElement?,
-                         transform: GroupTransform?, decorationsOnly: Bool = false) {
+                         transform: GroupTransform?, decorationsOnly: Bool = false,
+                         groups: [Int] = []) {
         for child in tree.children ?? [] {
             guard let element = child as? XMLElement, let name = element.name else { continue }
             let local = name.contains(":") ? String(name.split(separator: ":").last!) : name
@@ -361,6 +452,10 @@ public final class PPTXDocument {
                                              width: moved.width / canvasSize.width,
                                              height: moved.height / canvasSize.height)
                     }
+                    shape.id = Self.shapeID(of: element)
+                    shape.name = Self.shapeName(of: element)
+                    shape.ancestry = groups
+                    shape.isDecoration = decorationsOnly
                     shapes.append(shape)
                 }
             case "grpSp":
@@ -383,8 +478,55 @@ public final class PPTXDocument {
                         placedOrigin: placed.origin,
                         placedSize: placed.size)
                 }
+                var inside = groups
+                let groupID = Self.shapeID(of: element)
+                if groupID != 0 { inside.append(groupID) }
                 collect(from: element, into: &shapes, relations: relations, part: part,
-                        layout: layout, master: master, transform: inner, decorationsOnly: decorationsOnly)
+                        layout: layout, master: master, transform: inner, decorationsOnly: decorationsOnly,
+                        groups: inside)
+            case "AlternateContent":
+                // PowerPoint кладе в mc:AlternateContent усе, чого не знають старіші читачі: 3D-моделі, ролики й
+                // звук з ефектами, morph, масштаб слайда. До кожного такого вибору є запасний варіант
+                // (mc:Fallback) — зазвичай картинка-знімок, — без нього береться mc:Choice. Раніше такі слайди
+                // виходили порожніми.
+                func localName(_ node: XMLElement) -> String {
+                    let full = node.name ?? ""
+                    return full.contains(":") ? String(full.split(separator: ":").last!) : full
+                }
+                let options = (element.children ?? []).compactMap { $0 as? XMLElement }
+                let before = shapes.count
+                for option in options where localName(option) == "Fallback" {
+                    collect(from: option, into: &shapes, relations: relations, part: part,
+                            layout: layout, master: master, transform: transform, decorationsOnly: decorationsOnly,
+                            groups: groups)
+                }
+                if shapes.count == before {
+                    for option in options where localName(option) == "Choice" {
+                        collect(from: option, into: &shapes, relations: relations, part: part,
+                                layout: layout, master: master, transform: transform, decorationsOnly: decorationsOnly,
+                                groups: groups)
+                        if shapes.count > before { break }
+                    }
+                }
+            case "graphicFrame":
+                // Таблиця (`a:tbl`), діаграма (`c:chart`), SmartArt (`dgm:relIds`) і вставлений об'єкт OLE:
+                // розкладаємо на звичайні фігури — прямокутники, лінії, многокутники й текст, — далі їх малює
+                // той самий код, що й решту слайда (див. PPTXGraphicFrames.swift).
+                // Інше (вставлений об'єкт OLE) — запасна картинка всередині `graphicData`.
+                let built = graphicFrame(element, relations: relations, part: part,
+                                         transform: transform, groups: groups, decoration: decorationsOnly)
+                if !built.isEmpty {
+                    shapes.append(contentsOf: built)
+                } else if let data = element.descendants(named: "graphicData").first {
+                    collect(from: data, into: &shapes, relations: relations, part: part,
+                            layout: layout, master: master, transform: transform, decorationsOnly: decorationsOnly,
+                            groups: groups)
+                }
+            case "oleObj":
+                // Запасна картинка вставленого об'єкта (`p:oleObj/p:pic`) — усередині graphicFrame.
+                collect(from: element, into: &shapes, relations: relations, part: part,
+                        layout: layout, master: master, transform: transform, decorationsOnly: decorationsOnly,
+                        groups: groups)
             default:
                 continue
             }
@@ -501,7 +643,8 @@ public final class PPTXDocument {
             shadow = themeEffects[index - 1]
         }
 
-        return Shape(frame: rect, fill: shapeFill,
+        let embedsVideo = ((try? element.nodes(forXPath: ".//*[local-name()='videoFile' or local-name()='quickTimeFile']")) ?? []).isEmpty == false
+        var result = Shape(frame: rect, fill: shapeFill,
                      strokeColor: strokeColor, strokeWidth: strokeWidth,
                      outline: shape,
                      paragraphs: paragraphs(in: element, layout: layout, master: master),
@@ -512,6 +655,42 @@ public final class PPTXDocument {
                      autofit: autofitMode,
                      shadow: shadow,
                      textShadow: textShadow(of: element, layout: layout, master: master))
+        result.isVideo = embedsVideo
+        result.media = Self.media(in: element, relations: relations, part: part)
+        return result
+    }
+
+    /// Звук чи ролик, вставлений у фігуру: `a:audioFile`/`a:videoFile` (посилання) і `p14:media` (дані в архіві).
+    private static func media(in element: XMLElement, relations: [String: String], part: String) -> Media? {
+        guard let nvPr = element.elements.first(where: { $0.local.hasPrefix("nv") })?.child("nvPr") else { return nil }
+        var kind: Media.Kind?
+        var linked: String?
+        for child in nvPr.elements {
+            switch child.local {
+            case "videoFile", "quickTimeFile": kind = .video; linked = child.attrLocal("link")
+            case "audioFile", "wavAudioFile": kind = .audio; linked = child.attrLocal("link") ?? child.attrLocal("embed")
+            default: break
+            }
+        }
+        guard let kind else { return nil }
+        var result = Media(kind: kind, part: nil, link: nil)
+        if let extra = nvPr.descendants(named: "media").first {
+            if let embed = extra.attrLocal("embed"), let target = relations[embed] {
+                result.part = resolve(target, from: part)
+            }
+            if let trim = extra.child("trim") {
+                result.trimStart = (Double(trim.attr("st") ?? "") ?? 0) / 1000
+                result.trimEnd = trim.attr("end").flatMap(Double.init).map { $0 / 1000 }
+            }
+            if let fade = extra.child("fade") {
+                result.fadeIn = (Double(fade.attr("in") ?? "") ?? 0) / 1000
+                result.fadeOut = (Double(fade.attr("out") ?? "") ?? 0) / 1000
+            }
+        }
+        if result.part == nil, let linked, let target = relations[linked] {
+            if target.contains("://") { result.link = target } else { result.part = resolve(target, from: part) }
+        }
+        return result
     }
 
     // MARK: - Тіні
@@ -603,7 +782,7 @@ public final class PPTXDocument {
     }
 
     /// Чи є в елемента прямий нащадок із таким іменем (без простору імен).
-    private static func has(_ element: XMLElement, child name: String) -> Bool {
+    static func has(_ element: XMLElement, child name: String) -> Bool {
         ((try? element.nodes(forXPath: "./*[local-name()='\(name)']")) ?? []).isEmpty == false
     }
 
@@ -666,7 +845,16 @@ public final class PPTXDocument {
         }
     }
 
-    private func paragraphs(in element: XMLElement, layout: XMLElement? = nil, master: XMLElement? = nil) -> [Paragraph] {
+    /// Властивості тексту, що йдуть «знизу»: стиль таблиці (`tcTxStyle`) і посилання на шрифт блока SmartArt
+    /// (`dsp:style/fontRef`). Власні властивості шматка сильніші, стилі презентації за умовчанням — слабші.
+    struct TextBase {
+        var color: CGColor?
+        var bold = false
+        var italic = false
+    }
+
+    func paragraphs(in element: XMLElement, layout: XMLElement? = nil, master: XMLElement? = nil,
+                    base: TextBase = TextBase()) -> [Paragraph] {
         var result: [Paragraph] = []
         // Властивості рівнів списку, звідки абзац успадковує маркер і відступи:
         // свій `lstStyle`, той самий заповнювач у розмітці й зразку, стилі
@@ -779,14 +967,15 @@ public final class PPTXDocument {
                 }
                 let size = Double(own("sz") ?? "") ?? 1800
                 let color = style.flatMap { Self.solidColor(in: $0, theme: theme) }
+                    ?? base.color
                     ?? defaults.lazy.compactMap { Self.directColor(in: $0, theme: self.theme) }.first
                     ?? CGColor(red: 0, green: 0, blue: 0, alpha: 1)
                 let font = Self.fontName(in: style)
                     ?? defaults.lazy.compactMap { Self.fontName(in: $0) }.first
                 runs.append(Run(text: text,
                                 size: size / 100,
-                                isBold: own("b") == "1",
-                                isItalic: own("i") == "1",
+                                isBold: (style?.attribute(forName: "b")?.stringValue ?? (base.bold ? "1" : inheritedText("b"))) == "1",
+                                isItalic: (style?.attribute(forName: "i")?.stringValue ?? (base.italic ? "1" : inheritedText("i"))) == "1",
                                 isUnderlined: (own("u") ?? "none") != "none",
                                 color: color,
                                 fontName: resolved(font: font)))
@@ -810,7 +999,7 @@ public final class PPTXDocument {
 
     // MARK: - Дрібниці розбору
 
-    private static let relationshipNamespace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    static let relationshipNamespace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
     /// Текст шматка рядка — із сирого XML, а не зі `stringValue`.
     ///
@@ -819,7 +1008,7 @@ public final class PPTXDocument {
     /// `nodePreserveWhitespace` цього не міняють — перевірено. А в презентації
     /// пробіл між словами часто стоїть окремим шматком, бо в нього
     /// другое начертание. Из-за этого выходило «розсіялисяпо околицях».
-    private static func text(of node: XMLElement) -> String {
+    static func text(of node: XMLElement) -> String {
         let raw = node.xmlString
         guard let open = raw.firstIndex(of: ">"), let close = raw.lastIndex(of: "<"),
               open < close else { return node.stringValue ?? "" }
@@ -830,11 +1019,11 @@ public final class PPTXDocument {
     /// куски строки слипаются: «розсіялисяпо околицях» вместо «розсіялися по
     /// околицях». У презентації пробіл часто стоїть окремим шматком, бо
     /// в нього інше накреслення.
-    private static let xmlOptions: XMLNode.Options = [.nodePreserveWhitespace,
+    static let xmlOptions: XMLNode.Options = [.nodePreserveWhitespace,
                                                       .nodeLoadExternalEntitiesNever]
 
     /// Зв'язки частини: `rId7` → куди він веде.
-    private static func relations(of part: String, in archive: ZipArchive.Reader) -> [String: String] {
+    static func relations(of part: String, in archive: ZipArchive.Reader) -> [String: String] {
         let folder = (part as NSString).deletingLastPathComponent
         let name = (part as NSString).lastPathComponent
         let path = folder.isEmpty ? "_rels/\(name).rels" : "\(folder)/_rels/\(name).rels"
@@ -851,7 +1040,7 @@ public final class PPTXDocument {
     }
 
     /// Шлях зв'язку — відносний. Зводимо його до імені частини архіву.
-    private static func resolve(_ target: String, from part: String) -> String {
+    static func resolve(_ target: String, from part: String) -> String {
         if target.hasPrefix("/") { return String(target.dropFirst()) }
         var pieces = (part as NSString).deletingLastPathComponent.split(separator: "/").map(String.init)
         for piece in target.split(separator: "/") {
@@ -866,20 +1055,20 @@ public final class PPTXDocument {
         return Int(digits) ?? 0
     }
 
-    private static func embedID(of blip: XMLElement) -> String? {
+    static func embedID(of blip: XMLElement) -> String? {
         if let value = blip.attribute(forLocalName: "embed", uri: relationshipNamespace)?.stringValue {
             return value
         }
         return blip.attributes?.first { $0.name?.hasSuffix(":embed") == true }?.stringValue
     }
 
-    private static func attribute(_ element: XMLElement, path: String, name: String) -> String? {
+    static func attribute(_ element: XMLElement, path: String, name: String) -> String? {
         ((try? element.nodes(forXPath: path))?.first as? XMLElement)?
             .attribute(forName: name)?.stringValue
     }
 
     /// Місце фігури: `<a:off>` і `<a:ext>` в EMU.
-    private static func frame(in element: XMLElement) -> CGRect? {
+    static func frame(in element: XMLElement) -> CGRect? {
         guard let xfrm = (try? element.nodes(forXPath: ".//*[local-name()='xfrm']"))?.first as? XMLElement,
               let off = (try? xfrm.nodes(forXPath: "./*[local-name()='off']"))?.first as? XMLElement,
               let ext = (try? xfrm.nodes(forXPath: "./*[local-name()='ext']"))?.first as? XMLElement,
@@ -911,7 +1100,7 @@ public final class PPTXDocument {
         return nil
     }
 
-    private static func fontName(in style: XMLElement?) -> String? {
+    static func fontName(in style: XMLElement?) -> String? {
         guard let style else { return nil }
         for path in ["./*[local-name()='latin']", "./*[local-name()='cs']"] {
             if let font = (try? style.nodes(forXPath: path))?.first as? XMLElement,
@@ -924,7 +1113,7 @@ public final class PPTXDocument {
 
     /// Ім'я шрифту з посилання на шрифт теми: «+mj-lt» — заголовний,
     /// «+mn-lt» — основний. Звичайне ім'я повертається як є.
-    private func resolved(font name: String?) -> String? {
+    func resolved(font name: String?) -> String? {
         guard let name, name.hasPrefix("+") else { return name }
         return name.hasPrefix("+mj") ? themeFonts.major : themeFonts.minor
     }
@@ -957,7 +1146,7 @@ public final class PPTXDocument {
     }
 
     /// Перехід кольору ПРЯМОГО нащадка `<a:gradFill>`.
-    private static func gradient(in element: XMLElement, theme: [String: CGColor]) -> Gradient? {
+    static func gradient(in element: XMLElement, theme: [String: CGColor]) -> Gradient? {
         guard let fill = (try? element.nodes(forXPath: "./*[local-name()='gradFill']"))?.first as? XMLElement
         else { return nil }
         var stops: [(position: Double, color: CGColor)] = []
@@ -989,27 +1178,27 @@ public final class PPTXDocument {
     }
 
     /// Чи є в елемента такий прямий нащадок — наприклад `<a:noFill/>`.
-    private static func hasDirect(_ element: XMLElement, name: String) -> Bool {
+    static func hasDirect(_ element: XMLElement, name: String) -> Bool {
         ((try? element.nodes(forXPath: "./*[local-name()='\(name)']")) ?? []).isEmpty == false
     }
 
     /// Суцільний колір ПРЯМОГО нащадка — заливка самого елемента, а не того,
     /// що лежить у нього всередині.
-    private static func directColor(in element: XMLElement, theme: [String: CGColor]) -> CGColor? {
+    static func directColor(in element: XMLElement, theme: [String: CGColor]) -> CGColor? {
         guard let solid = (try? element.nodes(forXPath: "./*[local-name()='solidFill']"))?
                 .first as? XMLElement else { return nil }
         return color(of: solid, theme: theme)
     }
 
     /// Суцільний колір: свій шістнадцятковий або посилання на колір теми.
-    private static func solidColor(in element: XMLElement, theme: [String: CGColor]) -> CGColor? {
+    static func solidColor(in element: XMLElement, theme: [String: CGColor]) -> CGColor? {
         guard let solid = (try? element.nodes(forXPath: ".//*[local-name()='solidFill']"))?
                 .first as? XMLElement else { return nil }
         return color(of: solid, theme: theme)
     }
 
     /// `phClr` — колір-підстановка стилю теми (той, що в `bgRef`/`fillRef`).
-    private static func color(of solid: XMLElement, theme: [String: CGColor], phClr: CGColor? = nil) -> CGColor? {
+    static func color(of solid: XMLElement, theme: [String: CGColor], phClr: CGColor? = nil) -> CGColor? {
         if let own = (try? solid.nodes(forXPath: "./*[local-name()='srgbClr']"))?.first as? XMLElement,
            let hex = own.attribute(forName: "val")?.stringValue {
             return color(hex: hex).map { transformed($0, by: own) }
@@ -1026,7 +1215,7 @@ public final class PPTXDocument {
     /// `satMod`. PowerPoint рахує tint/shade у лінійному світлі, а не в sRGB:
     /// «shade 85 %» білого — це 238, а не 217. Без цього фон теми виходив
     /// сірішим і темнішим, ніж у PowerPoint.
-    private static func transformed(_ color: CGColor, by element: XMLElement) -> CGColor {
+    static func transformed(_ color: CGColor, by element: XMLElement) -> CGColor {
         let children = (element.children ?? []).compactMap { $0 as? XMLElement }
         guard !children.isEmpty, let parts = color.components, parts.count >= 3 else { return color }
         func value(_ node: XMLElement) -> Double {
@@ -1045,11 +1234,17 @@ public final class PPTXDocument {
             case "shade":
                 let t = value(node)
                 (r, g, b) = (gamma(linear(r) * t), gamma(linear(g) * t), gamma(linear(b) * t))
-            case "lumMod", "lumOff", "satMod":
+            case "lumMod", "lumOff", "satMod", "satOff", "hueOff":
                 var (h, sat, l) = hsl(r, g, b)
                 if local == "lumMod" { l = min(1, max(0, l * value(node))) }
                 if local == "lumOff" { l = min(1, max(0, l + value(node))) }
                 if local == "satMod" { sat = min(1, max(0, sat * value(node))) }
+                if local == "satOff" { sat = min(1, max(0, sat + value(node))) }
+                if local == "hueOff" {
+                    // Зсув відтінку — у 60 000-х градуса; у SmartArt «різнобарвний» ряд кольорів зроблено саме ним.
+                    h += (Double(node.attribute(forName: "val")?.stringValue ?? "") ?? 0) / 21_600_000
+                    h -= h.rounded(.down)
+                }
                 (r, g, b) = rgb(h, sat, l)
             case "alpha":
                 alpha = min(1, max(0, value(node)))
@@ -1060,7 +1255,7 @@ public final class PPTXDocument {
         return CGColor(red: r, green: g, blue: b, alpha: alpha)
     }
 
-    private static func hsl(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
+    static func hsl(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
         let hi = max(r, g, b), lo = min(r, g, b)
         let l = (hi + lo) / 2
         guard hi > lo else { return (0, 0, l) }
@@ -1074,7 +1269,7 @@ public final class PPTXDocument {
         return (h, s, l)
     }
 
-    private static func rgb(_ h: Double, _ s: Double, _ l: Double) -> (Double, Double, Double) {
+    static func rgb(_ h: Double, _ s: Double, _ l: Double) -> (Double, Double, Double) {
         guard s > 0 else { return (l, l, l) }
         func channel(_ p: Double, _ q: Double, _ t0: Double) -> Double {
             var t = t0
@@ -1111,7 +1306,7 @@ public final class PPTXDocument {
         return (part, styles, relations)
     }
 
-    private static func color(hex: String) -> CGColor? {
+    static func color(hex: String) -> CGColor? {
         var value: UInt64 = 0
         guard Scanner(string: hex).scanHexInt64(&value), hex.count >= 6 else { return nil }
         return CGColor(red: Double((value >> 16) & 0xFF) / 255,
@@ -1121,7 +1316,7 @@ public final class PPTXDocument {
 
     /// Якщо теми немає, кольори все одно мають бути осмисленими: текст темний,
     /// фон світлий. Порожній слайд краще показати чорним по білому, ніж ніяк.
-    private static func defaultScheme(_ name: String) -> CGColor? {
+    static func defaultScheme(_ name: String) -> CGColor? {
         switch name {
         case "bg1", "lt1", "background1": return CGColor(red: 1, green: 1, blue: 1, alpha: 1)
         case "tx1", "dk1", "text1":       return CGColor(red: 0, green: 0, blue: 0, alpha: 1)
@@ -1222,7 +1417,7 @@ public final class PPTXDocument {
 
     /// Колір із самого елемента кольору (`srgbClr`/`schemeClr`), а не з
     /// обгортки `solidFill`.
-    private static func color(ofColour element: XMLElement, theme: [String: CGColor], phClr: CGColor?) -> CGColor? {
+    static func color(ofColour element: XMLElement, theme: [String: CGColor], phClr: CGColor?) -> CGColor? {
         let local = (element.name ?? "").split(separator: ":").last.map(String.init) ?? ""
         switch local {
         case "srgbClr":

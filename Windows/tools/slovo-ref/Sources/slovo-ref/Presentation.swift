@@ -45,6 +45,10 @@ func checkPresentation() {
         print("slide \(index): bg \(fillText(slide.background)) shapes \(slide.shapes.count)")
         for (number, shape) in slide.shapes.enumerated() {
             print("  shape \(number): frame \(rectText(shape.frame)) fill \(fillText(shape.fill)) stroke \(cgColorText(shape.strokeColor)) \(shape.strokeWidth) outline \(shape.outline.rawValue) rot \(shape.rotation) flip \(shape.flipH) \(shape.flipV) crop \(shape.crop.left) \(shape.crop.top) \(shape.crop.right) \(shape.crop.bottom) empty \(shape.crop.isEmpty) anchor \(shape.anchor) scale \(shape.fontScale) autofit \(shape.autofit) shadow \(shadowText(shape.shadow)) textShadow \(shadowText(shape.textShadow))")
+            // Таблиці, діаграми, SmartArt (28.11): свої поля тексту й вершини многокутника.
+            if shape.insets != nil || !shape.points.isEmpty || shape.outline == .polygon {
+                print("    geo closed \(shape.closed) insets \(shape.insets.map { $0.map { "\($0)" }.joined(separator: ",") } ?? "-") points \(shape.points.map { "\(Double($0.x)),\(Double($0.y))" }.joined(separator: " "))")
+            }
             for (p, paragraph) in shape.paragraphs.enumerated() {
                 print("    para \(p): align \(paragraph.alignment) indent \(paragraph.indent) bullet «\(paragraph.bullet ?? "-")» marL \(paragraph.marginLeft) first \(paragraph.firstIndent) buFont \(paragraph.bulletFont ?? "-") buColor \(cgColorText(paragraph.bulletColor)) buSize \(paragraph.bulletSize.map { "\($0)" } ?? "-")")
                 for run in paragraph.runs {

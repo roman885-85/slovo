@@ -131,6 +131,11 @@ public static partial class CoreCheck
         if (Want("resources")) Resources(dataPath);
         if (Want("import")) Import(dataPath);
         if (Want("presentation")) Presentation();
+        // Ефекти презентації — лише на вимогу: еталона на Mac у порівнянні `diff` немає (там своя самоперевірка).
+        if (only == "presentation-effects") PresentationEffects();
+        if (only == "presentation-graphics") PresentationGraphics();
+        if (only == "presentation-play") PresentationPlay();
+        if (only == "presentation-bench") PresentationBench();
         if (Want("web")) Web(dataPath);
     }
 

@@ -214,6 +214,12 @@ public static class Snapshot
                 // на кожному що в передпоказі (вірш / картинка) і що в залі (текст / картинка).
                 Console.WriteLine("  " + ShowCheck.Run(folder));
             }
+            if (args.Contains("--effects-check"))
+            {
+                // Ефекти презентації в залі (Diagnostics+PresentationEffects.hallFrames на Mac): пробна презентація —
+                // у справжньому показі, клацання, перехід, звук і ролик; що бачить зал — піксель кадру залу.
+                Console.WriteLine("  " + EffectsCheck.Run(folder));
+            }
             if (args.Contains("--ndi-audio-check"))
             {
                 // Звук у NDI: джерело «Слово-звук» отримує тон 440 Гц (−12 дБFS) порціями по 10 мс,

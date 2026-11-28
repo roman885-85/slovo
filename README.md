@@ -62,7 +62,7 @@ Android і «Проповідник Слова» для Windows.
 
 ## Презентації, зображення, медіа, екран, текст
 
-- **Презентації** — PDF і PowerPoint, мініатюри сторінок, переходи.
+- **Презентації** — PDF і PowerPoint, мініатюри сторінок; у PowerPoint — переходи, анімація об'єктів, morph, вставлені звук і відео, таблиці, діаграми й SmartArt.
 - **Зображення** — показ і слайд-шоу з інтервалом.
 - **Медіа** — відео, звук, мережеві потоки, YouTube.
 - **Фонограми (мінусовки)** — окремий плеєр зі своїм списком, що грає під
@@ -339,7 +339,7 @@ Releases.
 
 ## Стан
 
-«Слово» для macOS і для Windows — версія 1.4.5 (Пульт Слова 3.0, Планшет Слова 2.0). Що нового й
+«Слово» для macOS і для Windows — версія 1.4.6 (Пульт Слова 3.0, Планшет Слова 2.0). Що нового й
 що виправлено — у [CHANGELOG.md](CHANGELOG.md).
 
 ## Ліцензії
@@ -432,7 +432,7 @@ shown.
 - **Songs** — songbooks with groups, search by number, title or lyrics; song
   parts (verse, chorus, bridge) with their own colours; song and songbook
   editor.
-- **Presentations, pictures, media, screen, text** — PDF and PowerPoint;
+- **Presentations, pictures, media, screen, text** — PDF and PowerPoint (with transitions, animations, Morph, embedded media, tables, charts and SmartArt);
   pictures and slideshows; video, audio, network streams, YouTube; a monitor or
   another app's window on the projector; announcements.
 - **Backing tracks** — a separate player with its own list that plays under

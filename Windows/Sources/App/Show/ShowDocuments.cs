@@ -30,11 +30,12 @@ public static class ShowDocuments
         }
     }
 
-    sealed class Presentation : IShowDocument
+    sealed class Presentation : IPresentationDocument
     {
         readonly PPTXDocument _document;
         public Presentation(string path) { _document = new PPTXDocument(path); }
         public int Count => _document.Count;
+        public PPTXDocument Document => _document;
 
         /// Сторінка презентації у висоту залу: менше — мило на проекторі, більше — даремно.
         public SKImage? Render(int page, int height)

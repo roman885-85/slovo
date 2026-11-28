@@ -2174,6 +2174,8 @@ enum Diagnostics {
         ("підказки", { hintsSection(state: $0) }),
         ("дозволи", { permissionsSection(state: $0) }),
         ("показ", { showTabsSection(state: $0) + projectorScreenNoticeSection(state: $0) }),
+        ("презентація-ефекти", { presentationEffectsSection(state: $0) }),
+        ("презентація-графіка", { presentationGraphicsSection(state: $0) }),
         ("мова", { languageSection(state: $0) + russianLeftoversSection(state: $0)
                     + unlabeledButtonsSection(state: $0) }),
         ("параметри", { settingsTabsSection(state: $0) }),

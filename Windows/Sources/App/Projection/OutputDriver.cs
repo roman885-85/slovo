@@ -69,6 +69,8 @@ public sealed class OutputDriver
         };
         // Наближення їде плавно: кожен крок — новий кадр показаної сторінки (без переходу).
         SlideFocus.Shared.ShownChanged += () => { if (_state.StillShown) ScheduleHall(false); };
+        // Кадри анімації слайда (переходи, кроки, відео в слайді) — теж без переходу: кожен кадр одразу в зал.
+        state.StillFrameChanged += () => ScheduleHall(false);
         // Кадр плеєра — шаром поверх слайда в залі, «живому екрані» й передпоказі.
         state.MediaScreenChanged += ApplyVideo;
         state.Media.Changed += ApplyVideo;
@@ -135,7 +137,7 @@ public sealed class OutputDriver
     /// Відбиток вмісту кадру: слайд, стиль, свій шаблон (за його JSON — шаблон правиться на місці,
     /// посилання на той самий об'єкт нічого б не сказало), тексти об'єктів, фон, картинка показу з
     /// наближенням. Розмір і поверхня додаються окремо для кожного виводу.
-    static int ContentKey(SlideDrawing.Order order, string? still, Avalonia.Rect? focus)
+    static int ContentKey(SlideDrawing.Order order, string? still, Avalonia.Rect? focus, int frameRevision = 0)
     {
         var hash = new HashCode();
         if (still != null)
@@ -143,6 +145,8 @@ public sealed class OutputDriver
             hash.Add(1);
             hash.Add(still);
             hash.Add(focus);
+            // Кадри анімації слайда лежать під одним ключем — відрізняє їх лише номер кадру.
+            hash.Add(frameRevision);
             return hash.ToHashCode();
         }
         hash.Add(2);
@@ -215,7 +219,7 @@ public sealed class OutputDriver
     public SkiaSharp.SKImage? NdiFrame(int width, int height, bool transparent)
     {
         var slide = _state.HallSlide;
-        var still = _state.IsLive && !_state.IsBlackout ? _state.LiveStill : null;
+        var still = _state.IsLive && !_state.IsBlackout ? _state.LiveStillImageKey : null;
         var style = _state.Style;
         var preset = _state.Preset(OutputKind.Ndi);
         if (_state.IsBlackout) { style = new SlideStyle { BackgroundColor = SlideStyle.RGBA.Black }; preset = null; }
@@ -240,7 +244,7 @@ public sealed class OutputDriver
     public void RenderOutputFrame(string key, int generation, int width, int height, bool transparent, Action<SkiaSharp.SKImage?, int> done)
     {
         var slide = _state.HallSlide;
-        var still = _state.IsLive && !_state.IsBlackout ? _state.LiveStill : null;
+        var still = _state.IsLive && !_state.IsBlackout ? _state.LiveStillImageKey : null;
         var style = _state.Style;
         var preset = _state.Preset(OutputKind.Ndi);
         if (_state.IsBlackout) { style = new SlideStyle { BackgroundColor = SlideStyle.RGBA.Black }; preset = null; }
@@ -259,7 +263,7 @@ public sealed class OutputDriver
     public SkiaSharp.SKImage? HallFrame(int width, int height)
     {
         var slide = _state.HallSlide;
-        var still = _state.IsLive && !_state.IsBlackout ? _state.LiveStill : null;
+        var still = _state.IsLive && !_state.IsBlackout ? _state.LiveStillImageKey : null;
         var style = _state.Style;
         var preset = _state.Preset(OutputKind.Screen);
         if (_state.IsBlackout) { style = new SlideStyle { BackgroundColor = SlideStyle.RGBA.Black }; preset = null; }
@@ -284,7 +288,7 @@ public sealed class OutputDriver
         // Вікно залу могло з'явитися щойно — кадр плеєра й до нього.
         ApplyVideo();
         var slide = _state.HallSlide;
-        var still = _state.IsLive && !_state.IsBlackout ? _state.LiveStill : null;
+        var still = _state.IsLive && !_state.IsBlackout ? _state.LiveStillImageKey : null;
         var style = _state.Style;
         var preset = _state.Preset(OutputKind.Screen);
         // Затемнення — чорний екран без застережень: ні тексту, ні фону, ні свого шаблону.
@@ -315,7 +319,7 @@ public sealed class OutputDriver
             if (still != null && SlideImageStore.Shared.Image(still) is { } picture) DrawStill(c, width, height, picture, focus);
             else SlideDrawing.Draw(order, c, width, height);
         }
-        var content = ContentKey(order, still, still != null ? focus : null);
+        var content = ContentKey(order, still, still != null ? focus : null, _state.StillFrameRevision);
         // Зал. Нове вікно залу (інша поверхня) чи сховане хрестиком — кадр однаково йде: перше —
         // порожнє, друге повертається саме з наступним кадром (Present).
         if (ProjectionController.Shared.Surface is not { } hallSurface) _hallKey = null;

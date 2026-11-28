@@ -214,6 +214,15 @@ final class ShowModel {
         return pages[index].title
     }
 
+    /// Слайд презентації разом з документом — для показу з переходом, анімацією й медіа.
+    /// `nil` — це картинка чи сторінка PDF.
+    func presentationSlide(at position: Int) -> (document: PPTXDocument, slide: Int)? {
+        guard pages.indices.contains(position), case let .slides(at, page) = pages[position].source,
+              documents.indices.contains(at), case .presentation(let deck) = documents[at],
+              deck.slides.indices.contains(page) else { return nil }
+        return (deck, page)
+    }
+
     /// Знак поточної сторінки, сталий, доки відкрито той самий файл: файл і
     /// номер сторінки в ньому. Номер у списку для цього не годиться: він
     /// зсувається, коли файл прибирають, і той самий номер дістається зовсім

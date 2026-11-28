@@ -1263,7 +1263,7 @@ final class MediaPlayerModel: ObservableObject {
     /// презентации — обычное дело на служении. Прежде картинка глушила и
     /// музыку: владелец — «звук останавливается, если переключиться на
     /// слайды».
-    func showStill(_ image: CGImage?, title: String = "") {
+    func showStill(_ image: CGImage?, title: String = "", animated: Bool = true) {
         if image != nil { yieldCapture() }
         if image != nil, mediaURL != nil, fileHasVideo { close() }
         // Показали картинку — значит она и в зале: уступку тексту снимаем.
@@ -1273,7 +1273,15 @@ final class MediaPlayerModel: ObservableObject {
         // и стоит в панели плеера.
         if mediaURL == nil { self.title = image == nil ? "" : title }
         hasVideo = image != nil || (mediaURL != nil && fileHasVideo)
-        deliverStill()
+        deliverStill(animated: animated)
+    }
+
+    /// Кадр анімації слайда презентації: міняє показане одразу, без переходу й без побічних дій
+    /// `showStill`. Якщо картинки в залі вже немає (її зняли), кадр нікуди не йде.
+    func pushStillFrame(_ image: CGImage) {
+        guard still != nil else { return }
+        still = image
+        deliverStill(animated: false)
     }
 
     /// Перемалювати показане, коли змінилося наближення. Саму картинку не

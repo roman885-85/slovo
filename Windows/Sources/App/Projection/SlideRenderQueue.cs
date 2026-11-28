@@ -107,10 +107,31 @@ public sealed class SlideImageStore
         }
     }
 
+    /// Кадри анімації слайда (програвач ефектів міняє їх тридцять разів на секунду): під своїм ключем, і замінений
+    /// кадр не звільняється одразу — його ще може малювати потік черги, що взяв його перед заміною.
+    readonly Dictionary<string, SKImage> _frames = new();
+    readonly Queue<(SKImage Image, long At)> _retiredFrames = new();
+
+    /// Покласти новий кадр під ключ, колишній — у відставку (звільниться за кілька сотень мілісекунд).
+    public void ReplaceFrame(string key, SKImage image)
+    {
+        lock (_lock)
+        {
+            if (_frames.TryGetValue(key, out var old) && !ReferenceEquals(old, image)) _retiredFrames.Enqueue((old, Environment.TickCount64));
+            _frames[key] = image;
+            while (_retiredFrames.Count > 0 && Environment.TickCount64 - _retiredFrames.Peek().At > 400)
+            {
+                var gone = _retiredFrames.Dequeue().Image;
+                if (!ReferenceEquals(gone, image)) gone.Dispose();
+            }
+        }
+    }
+
     public SKImage? Image(string path)
     {
         lock (_lock)
         {
+            if (_frames.TryGetValue(path, out var frame)) return frame;
             foreach (var (key, pinned) in _pinned) if (key == path) return pinned;
             if (_images.TryGetValue(path, out var ready)) return ready;
         }

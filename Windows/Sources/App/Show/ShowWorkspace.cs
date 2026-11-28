@@ -56,6 +56,9 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
     readonly FormField _seconds = new(13, true);
     readonly BottomCaption _secondsLabel = new() { FontSize = 13 };
     readonly WidthGrip _firstGrip = new(), _secondGrip = new();
+    /// Показ презентації з переходами, анімацією й медіа (лише для презентацій).
+    readonly PresentationPlayer? _player;
+    readonly MacCheckBox? _effectsBox, _autoBox;
     Avalonia.Threading.DispatcherTimer? _slideshow;
     int? _shownDeck;
     /// Що зараз у залі від показу — щоб наближення не скидалося на тій самій сторінці.
@@ -104,6 +107,22 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
         foreach (Control c in _tools.Cast<Control>().Concat(new Control[] { _show, _hide, _slideshowButton, _seconds, _secondsLabel,
                                                                             _files, _list, _preview, _caption, _firstGrip, _secondGrip }))
             Children.Add(c);
+        // Ефекти презентації: переходи, анімація, звук і відео. Власник: усе «само» має видимий вимикач.
+        if (kind == ShowModel.Kind.Presentation)
+        {
+            // Автоперехід слайда за його таймером — те саме, що клацання «далі».
+            _player = new PresentationPlayer(state) { OnAdvanceRequest = () => Step(1) };
+            _effectsBox = new MacCheckBox("", 13) { IsChecked = PresentationPlayer.EffectsEnabled };
+            _autoBox = new MacCheckBox("", 13) { IsChecked = PresentationPlayer.AutoAdvanceEnabled };
+            _effectsBox.Toggled += on =>
+            {
+                Defaults.Set(PresentationPlayer.EffectsKey, on);
+                if (!on) _player.Stop();
+            };
+            _autoBox.Toggled += on => Defaults.Set(PresentationPlayer.AutoAdvanceKey, on);
+            Children.Add(_effectsBox);
+            Children.Add(_autoBox);
+        }
         _firstGrip.OnDrag = delta =>
         {
             var column = kind == ShowModel.Kind.Presentation ? _files : _list;
@@ -148,6 +167,13 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
         ToolTip.SetTip(_show, Captions.T("Показать слайд"));
         ToolTip.SetTip(_hide, Captions.T("Скрыть слайд"));
         _secondsLabel.Text = Captions.T("с");
+        if (_effectsBox != null && _autoBox != null)
+        {
+            _effectsBox.Title = Captions.T("Эффекты");
+            ToolTip.SetTip(_effectsBox, Captions.T("Переходы, анимация объектов, звук и видео из презентации. Выключено — слайды показываются неподвижными страницами."));
+            _autoBox.Title = Captions.T("Автопереход");
+            ToolTip.SetTip(_autoBox, Captions.T("Листать слайды сами, когда в презентации задано время показа"));
+        }
         ApplySlideshowCaption();
         InvalidateArrange();
     }
@@ -183,6 +209,15 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
         Place(_seconds, new Rect(x + 1, y, 51, bezel));
         x += 51 + 8;
         Place(_secondsLabel, new Rect(x, y + 3, 20, 16));
+        if (_effectsBox != null && _autoBox != null)
+        {
+            x += 20 + 14;
+            var effectsWidth = _effectsBox.FittingWidth + 4;
+            var autoWidth = _autoBox.FittingWidth + 4;
+            Place(_effectsBox, new Rect(x, y + 2, effectsWidth, 18));
+            x += effectsWidth + 10;
+            Place(_autoBox, new Rect(x, y + 2, autoWidth, 18));
+        }
 
         var top = gap + toolbarHeight + gap;
         var height = Math.Max(0, size.Height - top - gap);
@@ -287,6 +322,11 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
 
     public void ShowCurrentPage() => Show();
 
+    /// Програвач ефектів презентації (у вкладки «Зображення» його немає) — самоперевірці.
+    public PresentationPlayer? Player => _player;
+    /// Скільки вставлених звуків і роликів грає — самоперевірці.
+    public int PlayingMediaCount => _player?.PlayingMediaCount ?? 0;
+
     public void HideCurrentPage() => Hide();
 
     /// «−»: у презентацій — увесь файл, у картинок — вибрана картинка.
@@ -366,6 +406,13 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
     /// Стрілки гортають показ — як вірші в Біблії; поки показ у залі, гортання міняє й зал.
     public bool Step(int delta, bool live = true)
     {
+        // Клацання спершу з'їдає крок анімації слайда, що стоїть у залі, і лише потім веде на інший слайд.
+        if (live && _player != null && PresentationPlayer.EffectsEnabled && _state.StillShown
+            && (delta > 0 ? _player.Advance() : delta < 0 && _player.Retreat()))
+        {
+            Refresh();
+            return true;
+        }
         if (!Model.Step(delta)) return false;
         SyncLists();
         Refresh();
@@ -389,14 +436,29 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
         // Наближення — лише для сторінки, на якій його зробили.
         if (!IsStillInHall(mark)) SlideFocus.Shared.DropForNewPage();
         _shownPageMark = mark;
-        // Картинка-файл іде в зал шляхом; сторінка документа — копією кадру під своїм знаком.
-        if (Model.Pages[Model.Index!.Value].Source.Picture is { } path) _state.ShowStill(path, Model.CurrentTitle);
-        else _state.ShowStill(mark, Copy(image), Model.CurrentTitle);
+        // Картинка-файл іде в зал шляхом; сторінка документа — копією кадру під своїм знаком;
+        // слайд презентації з переходом, анімацією чи медіа — через програвач ефектів.
+        if (Model.Pages[Model.Index!.Value].Source.Picture is { } path)
+        {
+            _player?.Stop();
+            _state.ShowStill(path, Model.CurrentTitle);
+        }
+        else if (_player != null && PresentationPlayer.EffectsEnabled && Model.PresentationSlide(Model.Index!.Value) is { } reference
+                 && PresentationPlayer.WantsPlayback(reference.Document.Slides[reference.Slide]))
+        {
+            _player.Present(reference.Document, reference.Slide, mark, Model.CurrentTitle);
+        }
+        else
+        {
+            _player?.Stop();
+            _state.ShowStill(mark, Copy(image), Model.CurrentTitle);
+        }
         Refresh();
     }
 
     void Hide()
     {
+        _player?.Stop();
         _state.ClearStill();
         Refresh();
     }

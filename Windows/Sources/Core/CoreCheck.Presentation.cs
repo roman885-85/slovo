@@ -41,6 +41,7 @@ public static partial class CoreCheck
         PPTXDocument.Outline.RoundedRectangle => "roundedRectangle",
         PPTXDocument.Outline.Ellipse => "ellipse",
         PPTXDocument.Outline.Line => "line",
+        PPTXDocument.Outline.Polygon => "polygon",
         _ => "rectangle",
     };
 
@@ -66,6 +67,9 @@ public static partial class CoreCheck
             {
                 var shape = slide.Shapes[number];
                 P($"  shape {number}: frame {RectText(shape.Frame)} fill {FillText(shape.Fill)} stroke {ColorText(shape.StrokeColor)} {D(shape.StrokeWidth)} outline {OutlineName(shape.Outline)} rot {D(shape.Rotation)} flip {B(shape.FlipH)} {B(shape.FlipV)} crop {D(shape.Crop.Left)} {D(shape.Crop.Top)} {D(shape.Crop.Right)} {D(shape.Crop.Bottom)} empty {B(shape.Crop.IsEmpty)} anchor {shape.Anchor} scale {D(shape.FontScale)} autofit {shape.Autofit} shadow {ShadowText(shape.Shadow)} textShadow {ShadowText(shape.TextShadow)}");
+                // Таблиці, діаграми, SmartArt (28.11): свої поля тексту й вершини многокутника.
+                if (shape.Insets != null || shape.Points.Count > 0 || shape.Outline == PPTXDocument.Outline.Polygon)
+                    P($"    geo closed {B(shape.Closed)} insets {(shape.Insets is { } insets ? string.Join(",", insets.Select(D)) : "-")} points {string.Join(" ", shape.Points.Select(point => $"{D(point.X)},{D(point.Y)}"))}");
                 for (var p = 0; p < shape.Paragraphs.Count; p++)
                 {
                     var paragraph = shape.Paragraphs[p];

@@ -1,0 +1,591 @@
+// =============================================================================
+//  PresentationPlayer.cs — показ презентації з ефектами PowerPoint
+//  (Native/Show/PresentationPlayer.swift)
+// =============================================================================
+//  Перехід між слайдами, анімація об'єктів за клацаннями, вставлені звук і відео.
+//
+//  Зал отримує готові кадри тією самою дорогою, що й нерухома сторінка
+//  (`AppState.PushStillFrame`), тому анімація одразу йде і на проектор, і в
+//  дзеркала, і в NDI та «Відео по Wi-Fi» — нових вікон і шарів немає. Кадри
+//  малюються поза головним потоком, а якщо малювання не встигає, зайвий такт
+//  просто пропускається.
+//
+//  Усе вимикається перемикачем «Ефекти» біля слайд-шоу: тоді презентація
+//  показується нерухомими сторінками, як раніше.
+//
+//  Відмінності від Mac: такт — таймер потоку з передачею в головний (а не
+//  NSTimer; так само працює й без вікна, у самоперевірці); кадри — SKBitmap,
+//  а не CGImage, тож їх звільняємо самі, і із запізненням: фоновий потік може
+//  ще малювати попередній; звук і ролик слайда — у `EmbeddedMedia` (LibVLC), і
+//  звуки різних слайдів з однаковим номером фігури не плутаються (ключ —
+//  слайд і фігура).
+// =============================================================================
+
+using System.Diagnostics;
+using Avalonia.Threading;
+using SkiaSharp;
+using Slovo.Core;
+
+namespace Slovo.App;
+
+public sealed class PresentationPlayer
+{
+    public const string EffectsKey = "presentationEffects";
+    public const string AutoAdvanceKey = "presentationAutoAdvance";
+
+    public static bool EffectsEnabled => !Defaults.Has(EffectsKey) || Defaults.Bool(EffectsKey);
+    public static bool AutoAdvanceEnabled => !Defaults.Has(AutoAdvanceKey) || Defaults.Bool(AutoAdvanceKey);
+
+    /// Кадрів на секунду.
+    const int FramesPerSecond = 30;
+
+    readonly AppState _state;
+    /// Автоперехід за таймером слайда: просить воркспейс гортнути.
+    public Action? OnAdvanceRequest;
+
+    public PresentationPlayer(AppState state) { _state = state; }
+
+    // ── Що в залі ──────────────────────────────────────────────────────────
+
+    PPTXDocument? _document;
+    int _slideIndex;
+    int _completed;
+    string _title = "";
+    SizeD _size = new(1920, 1080);
+    /// `StillSerial` залу після останнього, що віддав цей програвач: інший — зал уже не його.
+    int _lastSerial = -1;
+    (PPTXDocument Document, int Index)? _lastSlide;
+
+    PPTXDocument.Slide? Slide =>
+        _document != null && _slideIndex >= 0 && _slideIndex < _document.Slides.Count ? _document.Slides[_slideIndex] : null;
+
+    /// Скільки вставлених звуків і роликів грає зараз — самоперевірці.
+    public int PlayingMediaCount { get { lock (_embeddedLock) return _embedded.Values.Count(item => item.IsPlaying); } }
+
+    /// Колір центра останнього кадра ролика (за номером фігури) — самоперевірці.
+    public (int R, int G, int B)? VideoCenter(int shape)
+    {
+        lock (_embeddedLock)
+            return _embedded.FirstOrDefault(pair => pair.Key.Shape == shape).Value?.CenterPixel();
+    }
+
+    /// Стан вставлених звуків і роликів — самоперевірці: чи грає, де в файлі, скільки кадрів ролика прийшло.
+    public List<(int Slide, int Shape, bool Playing, double Position, long Frames)> MediaState()
+    {
+        lock (_embeddedLock)
+            return _embedded.Select(pair => (pair.Key.Slide, pair.Key.Shape, pair.Value.IsPlaying, pair.Value.Position, pair.Value.FramesDecoded)).ToList();
+    }
+
+    /// Скільки кроків анімації слайда вже виконано.
+    public int CompletedSteps => _completed;
+
+    /// Чи йде зараз перехід чи крок.
+    public bool IsBusy => _job is { IsWatch: false };
+
+    /// Чи стоїть у залі те, що віддав цей програвач.
+    public bool IsHoldingHall => _state.StillShown && _state.StillSerial == _lastSerial;
+
+    /// Чи слайду потрібен програвач: перехід, кроки анімації чи вставлене медіа.
+    public static bool WantsPlayback(PPTXDocument.Slide slide)
+    {
+        if (!EffectsEnabled) return false;
+        if (!slide.Transition.IsInstant) return true;
+        if (slide.Timeline.Steps.Count > 0) return true;
+        // Слайд лише з автопереходом: у залі стоїть як звичайна сторінка, але програвач веде таймер до наступного.
+        if (AutoAdvanceEnabled && slide.Transition.AdvanceAfter != null) return true;
+        return slide.Shapes.Any(shape => shape.Media != null);
+    }
+
+    // ── Показати слайд ─────────────────────────────────────────────────────
+
+    /// Слайд у зал. `mark` — знак сторінки показу (за ним воркспейс пізнає, що саме в залі).
+    public void Present(PPTXDocument document, int slideIndex, string mark, string title)
+    {
+        if (slideIndex < 0 || slideIndex >= document.Slides.Count) return;
+
+        // Те, що зараз у залі: з нього піде перехід. Копія — свій SKBitmap, його малює фоновий потік.
+        SKBitmap? previousHall = null;
+        if (_state.IsLive && _state.HallStillImage is { } hallImage)
+        {
+            try { previousHall = SKBitmap.FromImage(hallImage); }
+            catch (Exception error) { Journal.Say($"презентація: кадр залу не прочитався — {error.Message}"); }
+        }
+        var previousSlide = IsHoldingHall ? _lastSlide : null;
+        PPTXPlaybackState? previousState = null;
+        if (previousSlide is { } known && known.Index >= 0 && known.Index < known.Document.Slides.Count)
+        {
+            var was = known.Document.Slides[known.Index];
+            previousState = was.Timeline.State(was, _completed);
+        }
+
+        CancelJob();
+        RetireMediaForNewSlide();
+        _document = document;
+        _slideIndex = slideIndex;
+        _completed = 0;
+        _title = title;
+        var slide = document.Slides[slideIndex];
+        const double height = 1080.0;
+        _size = new SizeD(Math.Round(height * document.CanvasSize.Width / Math.Max(document.CanvasSize.Height, 1)), height);
+        _lastSlide = (document, slideIndex);
+
+        var target = RenderStatic(0);
+        if (target == null)
+        {
+            previousHall?.Dispose();
+            return;
+        }
+        var transition = slide.Transition;
+
+        if (previousHall != null && !transition.IsInstant)
+        {
+            // Слайд став «тим, що в залі», а малюнок — ще колишній: до першого кадру переходу.
+            var keep = ToImage(previousHall.Copy());
+            if (keep != null)
+            {
+                _state.AnnounceStill(mark, title, keep);
+                _lastSerial = _state.StillSerial;
+            }
+            // Для morph беремо ще й сам попередній слайд цього ж файла.
+            (PPTXDocument.Slide Slide, PPTXPlaybackState? State)? morphFrom = null;
+            if (transition.Kind == PPTXTransition.TransitionKind.Morph && previousSlide is { } before
+                && ReferenceEquals(before.Document, document) && before.Index >= 0 && before.Index < document.Slides.Count)
+                morphFrom = (document.Slides[before.Index], previousState);
+            var size = _size;
+            var effective = transition;
+            if (transition.Kind == PPTXTransition.TransitionKind.Morph && morphFrom == null)
+                effective = transition with { Kind = PPTXTransition.TransitionKind.Fade };
+            var nextState = slide.Timeline.State(slide, 0);
+            var oldBitmap = previousHall;
+            var newBitmap = target;
+            var job = new Job(JobKind.Transition, Math.Max(0.05, transition.Duration));
+            job.Resources.Add(oldBitmap);
+            job.Resources.Add(newBitmap);
+            Start(job,
+                (_, progress, _) =>
+                {
+                    if (morphFrom is { } from)
+                        return PPTXTransitionRenderer.MorphFrame(from.Slide, slide, document, progress, size, from.State, nextState);
+                    return PPTXTransitionRenderer.Frame(oldBitmap, newBitmap, effective, PPTXTransitionRenderer.Eased(progress), size);
+                },
+                () => AfterTransition(newBitmap.Copy()));
+        }
+        else
+        {
+            previousHall?.Dispose();
+            // Без власного переходу в слайда зал міняє сторінку так, як налаштовано в програмі.
+            var image = ToImage(target);
+            if (image == null) return;
+            _state.ShowStill(mark, image, title, asFrame: true);
+            _lastSerial = _state.StillSerial;
+            AfterTransition(null);
+        }
+    }
+
+    void AfterTransition(SKBitmap? target)
+    {
+        if (target != null)
+        {
+            var image = ToImage(target);
+            if (image != null) Deliver(image, true);
+        }
+        if (Slide is not { } slide) return;
+        if (slide.Timeline.Steps.Count > 0 && slide.Timeline.Steps[0].Automatic) RunStep(0);
+        else SettleIdle();
+    }
+
+    // ── Клацання ───────────────────────────────────────────────────────────
+
+    /// «Далі»: з'їсти крок анімації. `false` — кроків не лишилось, час на наступний слайд.
+    public bool Advance()
+    {
+        if (_document == null || !(IsHoldingHall || _job != null)) return false;
+        // Стеження за роликом — не анімація: клацання його не з'їдає.
+        if (_job is { IsWatch: false } running)
+        {
+            SkipJob(running);
+            return true;
+        }
+        if (Slide is not { } slide || _completed >= slide.Timeline.Steps.Count) return false;
+        RunStep(_completed);
+        return true;
+    }
+
+    /// «Назад»: зняти останній крок анімації. `false` — кроків немає, треба на попередній слайд.
+    public bool Retreat()
+    {
+        if (_document == null || !(IsHoldingHall || _job != null)) return false;
+        if (_job is { IsWatch: false })
+        {
+            CancelJob();
+            DeliverStatic();
+            return true;
+        }
+        if (_completed <= 0) return false;
+        _completed--;
+        DeliverStatic();
+        ScheduleAutoAdvance();
+        return true;
+    }
+
+    /// Усе зупинити: зал очищено чи там інше.
+    public void Stop()
+    {
+        CancelJob();
+        lock (_embeddedLock)
+        {
+            foreach (var item in _embedded.Values) item.Dispose();
+            _embedded.Clear();
+        }
+        _watchdog?.Dispose();
+        _watchdog = null;
+        CancelAutoAdvance();
+        _document = null;
+        _completed = 0;
+        _lastSerial = -1;
+        _lastSlide = null;
+    }
+
+    // ── Кроки анімації ─────────────────────────────────────────────────────
+
+    void RunStep(int index)
+    {
+        if (Slide is not { } slide || _document is not { } document || index < 0 || index >= slide.Timeline.Steps.Count)
+        {
+            SettleIdle();
+            return;
+        }
+        CancelAutoAdvance();
+        var step = slide.Timeline.Steps[index];
+        var job = new Job(JobKind.Step, Math.Max(0.01, step.Duration)) { StepIndex = index };
+        for (var offset = 0; offset < step.Behaviors.Count; offset++)
+        {
+            var behavior = step.Behaviors[offset];
+            if (behavior.Action is PPTXTimeline.Action.Media media)
+                job.PendingCommands.Add((behavior.Begin, behavior.Target.ShapeID, media.Command));
+        }
+        var size = _size;
+        Start(job,
+            (time, _, overlays) =>
+            {
+                var state = slide.Timeline.State(slide, index, (index, time));
+                return PPTXRenderer.Image(slide, document, size, state, overlays);
+            },
+            () =>
+            {
+                _completed = index + 1;
+                DeliverStatic(true);
+                SettleIdle();
+            });
+    }
+
+    /// Після всіх дій: чекаємо клацання, але стежимо за відео й таймером автопереходу.
+    void SettleIdle()
+    {
+        ScheduleAutoAdvance();
+        if (HasPlayingVideo && Slide is { } slide && _document is { } document)
+        {
+            var size = _size;
+            var state = slide.Timeline.State(slide, _completed);
+            Start(new Job(JobKind.Watch, double.PositiveInfinity),
+                (_, _, overlays) => PPTXRenderer.Image(slide, document, size, state, overlays),
+                () => { });
+        }
+        else
+        {
+            StartWatchdogIfNeeded();
+        }
+    }
+
+    bool HasPlayingVideo { get { lock (_embeddedLock) return _embedded.Values.Any(item => item.IsPlaying && item.HasVideo); } }
+
+    // ── Автоперехід ────────────────────────────────────────────────────────
+
+    Timer? _advanceTimer;
+    int _advanceToken;
+
+    void CancelAutoAdvance()
+    {
+        _advanceToken++;
+        _advanceTimer?.Dispose();
+        _advanceTimer = null;
+    }
+
+    void ScheduleAutoAdvance()
+    {
+        CancelAutoAdvance();
+        if (!AutoAdvanceEnabled || Slide?.Transition.AdvanceAfter is not { } seconds) return;
+        var token = _advanceToken;
+        _advanceTimer = new Timer(_ => Dispatcher.UIThread.Post(() =>
+        {
+            if (token != _advanceToken || !IsHoldingHall) return;
+            // Клацання, а не просто наступний слайд: крок анімації, що лишився, теж іде.
+            OnAdvanceRequest?.Invoke();
+        }), null, (int)Math.Max(50, seconds * 1000), Timeout.Infinite);
+    }
+
+    // ── Рушій кадрів ───────────────────────────────────────────────────────
+
+    enum JobKind { Transition, Step, Watch }
+
+    sealed class Job
+    {
+        public readonly JobKind Kind;
+        public readonly double Duration;
+        public readonly long Started = Stopwatch.GetTimestamp();
+        public int StepIndex;
+        public readonly List<(double Begin, int ShapeID, string Command)> PendingCommands = new();
+        /// Малюнки, що потрібні фоновому потоку, поки йде робота; звільняються із запізненням.
+        public readonly List<IDisposable> Resources = new();
+        public Job(JobKind kind, double duration) { Kind = kind; Duration = duration; }
+        public bool IsWatch => Kind == JobKind.Watch;
+    }
+
+    delegate SKBitmap? FrameRender(double time, double progress, IReadOnlyDictionary<int, SKBitmap> overlays);
+
+    Job? _job;
+    FrameRender? _jobRender;
+    Action? _jobFinish;
+    Timer? _ticker;
+    int _generation;
+    bool _rendering;
+    int _tickQueued;
+    Timer? _watchdog;
+
+    void Start(Job next, FrameRender render, Action finish)
+    {
+        CancelJob();
+        _job = next;
+        _jobRender = render;
+        _jobFinish = finish;
+        _generation++;
+        _ticker = new Timer(_ =>
+        {
+            // Один такт у черзі за раз: головний потік зайнятий — зайві такти не накопичуються.
+            if (Interlocked.Exchange(ref _tickQueued, 1) == 1) return;
+            Dispatcher.UIThread.Post(() => { Interlocked.Exchange(ref _tickQueued, 0); Tick(); }, DispatcherPriority.Render);
+        }, null, 0, 1000 / FramesPerSecond);
+    }
+
+    void CancelJob()
+    {
+        _ticker?.Dispose();
+        _ticker = null;
+        if (_job is { } old && old.Resources.Count > 0)
+        {
+            // Фоновий потік міг узяти малюнки перед скасуванням — звільняємо їх не одразу.
+            var resources = old.Resources.ToList();
+            Task.Delay(3000).ContinueWith(_ => { foreach (var resource in resources) { try { resource.Dispose(); } catch { } } });
+        }
+        _job = null;
+        _jobRender = null;
+        _jobFinish = null;
+        _generation++;
+        _rendering = false;
+    }
+
+    /// Такт: головний потік. Малювання — у фоні, а якщо попередній кадр ще не готовий, цей такт пропускаємо.
+    void Tick()
+    {
+        if (_job is not { } current || _jobRender is not { } render) return;
+        // Зал став чужим — гасимо все.
+        if (!IsHoldingHall) { Stop(); return; }
+        if (_rendering) return;
+        var time = Stopwatch.GetElapsedTime(current.Started).TotalSeconds;
+        var progress = double.IsFinite(current.Duration) ? Math.Min(1, time / current.Duration) : 0;
+
+        // Команди звуку й відео, чий час настав.
+        if (current.PendingCommands.Count > 0)
+        {
+            var left = new List<(double Begin, int ShapeID, string Command)>();
+            foreach (var command in current.PendingCommands)
+            {
+                if (command.Begin <= time) Run(command.Command, command.ShapeID);
+                else left.Add(command);
+            }
+            current.PendingCommands.Clear();
+            current.PendingCommands.AddRange(left);
+        }
+
+        var overlays = new Dictionary<int, SKBitmap>();
+        lock (_embeddedLock)
+        {
+            foreach (var ((_, slideIndex, shapeID), item) in _embedded)
+            {
+                if (!item.HasVideo || slideIndex != _slideIndex) continue;
+                if (item.CurrentFrame() is { } frame) overlays[shapeID] = frame;
+            }
+        }
+        _rendering = true;
+        var id = _generation;
+        var finishing = progress >= 1;
+        Task.Run(() =>
+        {
+            SKBitmap? image = null;
+            try { image = render(time, progress, overlays); }
+            catch (Exception error) { Journal.Say($"презентація: кадр не намалювався — {error.Message}"); }
+            finally { foreach (var frame in overlays.Values) frame.Dispose(); }
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_generation != id) { image?.Dispose(); return; }
+                _rendering = false;
+                if (image != null && ToImage(image) is { } frame) Deliver(frame, false);
+                if (finishing)
+                {
+                    var done = _jobFinish;
+                    CancelJob();
+                    done?.Invoke();
+                }
+                else if (current.IsWatch && !HasPlayingVideo)
+                {
+                    CancelJob();
+                    SettleIdle();
+                }
+            });
+        });
+    }
+
+    void SkipJob(Job running)
+    {
+        // Клацання під час анімації доводить її до кінця одразу.
+        var done = _jobFinish;
+        CancelJob();
+        if (running.Kind is JobKind.Transition or JobKind.Step) done?.Invoke();
+    }
+
+    void Deliver(SKImage image, bool settled)
+    {
+        _state.PushStillFrame(image, settled);
+        _lastSerial = _state.StillSerial;
+    }
+
+    /// SKBitmap → SKImage без копії: растр стає незмінним, і образ тримає його пам'ять сам.
+    static SKImage? ToImage(SKBitmap bitmap)
+    {
+        try
+        {
+            bitmap.SetImmutable();
+            return SKImage.FromBitmap(bitmap);
+        }
+        finally
+        {
+            bitmap.Dispose();
+        }
+    }
+
+    // ── Статичний кадр ─────────────────────────────────────────────────────
+
+    SKBitmap? RenderStatic(int count, IReadOnlyDictionary<int, SKBitmap>? overlays = null)
+    {
+        if (_document is not { } document || Slide is not { } slide) return null;
+        var state = slide.Timeline.State(slide, count);
+        return PPTXRenderer.Image(slide, document, _size, state, overlays);
+    }
+
+    void DeliverStatic(bool settled = false)
+    {
+        var overlays = new Dictionary<int, SKBitmap>();
+        lock (_embeddedLock)
+        {
+            foreach (var ((_, slideIndex, shapeID), item) in _embedded)
+                if (item.HasVideo && slideIndex == _slideIndex && item.CurrentFrame() is { } frame) overlays[shapeID] = frame;
+        }
+        try
+        {
+            if (RenderStatic(_completed, overlays) is { } bitmap && ToImage(bitmap) is { } image) Deliver(image, settled);
+        }
+        finally
+        {
+            foreach (var frame in overlays.Values) frame.Dispose();
+        }
+    }
+
+    // ── Звук і відео ───────────────────────────────────────────────────────
+
+    readonly object _embeddedLock = new();
+    readonly Dictionary<(PPTXDocument Document, int Slide, int Shape), EmbeddedMedia> _embedded = new();
+
+    /// Команда `p:cmd` для вставленого звуку чи ролика: `playFrom(0.0)`, `play`, `pause`, `togglePause`, `stop`, `stopAll`.
+    void Run(string raw, int shapeID)
+    {
+        if (_document is not { } document || Slide is not { } slide) return;
+        var command = raw.Trim();
+        var open = command.IndexOf('(');
+        var name = open >= 0 ? command[..open] : command;
+        var offset = 0.0;
+        if (open >= 0 && command.IndexOf(')') is var close and > 0 && close > open)
+            offset = SwiftText.ParseDouble(command[(open + 1)..close]) ?? 0;
+        if (name == "stopAll")
+        {
+            lock (_embeddedLock) foreach (var item in _embedded.Values) item.Stop();
+            return;
+        }
+        var key = (document, _slideIndex, shapeID);
+        Journal.Say($"презентація: слайд {_slideIndex + 1}, команда «{command}» для фігури {shapeID}");
+        EmbeddedMedia? existing;
+        lock (_embeddedLock) _embedded.TryGetValue(key, out existing);
+        if (existing != null)
+        {
+            Apply(name, offset, existing);
+            return;
+        }
+        // Не прикраса зі зразка: номери фігур зразка з номерами слайда не пов'язані й можуть збігатися.
+        var shape = slide.Shapes.FirstOrDefault(s => s.Id == shapeID && !s.IsDecoration);
+        if (shape?.Media is not { Part: { } part } info || document.MediaData(part) is not { } data)
+        {
+            Journal.Say($"презентація: у фігури {shapeID} немає даних звуку чи ролика — грати нічого");
+            return;
+        }
+        var media = _state.Media;
+        var gain = media.IsMuted ? 0 : MediaPlayerModel.Gain(media.Volume);
+        var created = EmbeddedMedia.Create(data, part, info, slide.Timeline.Media.FirstOrDefault(m => m.ShapeID == shapeID),
+                                           media.AudioDeviceId, gain);
+        if (created == null)
+        {
+            Journal.Say($"презентація: звук чи ролик слайда не заграв — {EmbeddedMedia.Unavailable ?? "файл не записався"}");
+            return;
+        }
+        lock (_embeddedLock) _embedded[key] = created;
+        Apply(name, offset, created);
+    }
+
+    static void Apply(string name, double offset, EmbeddedMedia item)
+    {
+        switch (name)
+        {
+            case "playFrom": item.PlayFrom(offset); break;
+            case "play" or "resume": item.Resume(); break;
+            case "pause": item.Pause(); break;
+            case "togglePause": item.TogglePause(); break;
+            case "stop": item.Stop(); break;
+        }
+    }
+
+    /// Новий слайд: звук із `numSld > 1` грає далі, решта замовкає.
+    void RetireMediaForNewSlide()
+    {
+        lock (_embeddedLock)
+        {
+            foreach (var (key, item) in _embedded.ToList())
+            {
+                item.SlidesLeft--;
+                if (item.SlidesLeft <= 0 || item.HasVideo)
+                {
+                    item.Dispose();
+                    _embedded.Remove(key);
+                }
+            }
+        }
+    }
+
+    void StartWatchdogIfNeeded()
+    {
+        bool any;
+        lock (_embeddedLock) any = _embedded.Count > 0;
+        if (_watchdog != null || !any) return;
+        _watchdog = new Timer(_ => Dispatcher.UIThread.Post(() =>
+        {
+            if (!IsHoldingHall) Stop();
+        }), null, 500, 500);
+    }
+}

@@ -146,8 +146,9 @@ public sealed class SlideSurface : Control
     {
         if (ReferenceEquals(image, _current)) return;
         _retired.Enqueue((image, System.Diagnostics.Stopwatch.GetTimestamp()));
-        // Звільняємо те, що пішло з екрана понад дві секунди тому.
-        while (_retired.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_retired.Peek().At).TotalSeconds > 2)
+        // Звільняємо те, що пішло з екрана понад три чверті секунди тому: кадри анімації слайда міняються
+        // тридцять разів на секунду, і по дві секунди кожного (по 8 МБ на кадр) — це півгігабайта пам'яті.
+        while (_retired.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_retired.Peek().At).TotalSeconds > 0.75)
         {
             var old = _retired.Dequeue().Image;
             if (!ReferenceEquals(old, _current) && !ReferenceEquals(old, _previous)) old.Dispose();

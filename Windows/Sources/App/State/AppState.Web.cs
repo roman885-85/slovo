@@ -71,6 +71,8 @@ public sealed partial class AppState
         {
             _webHooked = true;
             LiveChanged += ScheduleWebPublish;
+            // Проміжні кадри анімації слайда веб-сторінкам не шлемо — лише коли анімація стала.
+            StillFrameSettled += ScheduleWebPublish;
             // «Ок» у «Параметрах» — і сервер іде за новими портами.
             SettingsStore.Shared.Changed += () => Dispatcher.UIThread.Post(() => ApplyWebOutput(SettingsStore.Shared.Settings.Options));
         }
@@ -166,7 +168,7 @@ public sealed partial class AppState
     {
         if (!IsWebEnabled) return;
         var hall = HallSlide;
-        var still = IsLive && !IsBlackout ? LiveStill : null;
+        var still = IsLive && !IsBlackout ? LiveStillImageKey : null;
         // Поки в залі кадр плеєра чи картинка показу, на сторінці стояв би вірш, уже знятий
         // з проектора: віддаємо сторінці те саме, що й залу, — картинкою фону розкладки,
         // а під фільм — порожнечу (кіно в браузер цим каналом не передати).
@@ -206,7 +208,7 @@ public sealed partial class AppState
     string? WebStillID(string still)
     {
         var focus = SlideFocus.Shared.ShownRect;
-        var key = still + "|" + focus;
+        var key = still + "|" + focus + "|" + StillFrameRevision;
         if (_webStill is { } known && known.Still == key) return known.Id;
         if (SlideImageStore.Shared.Image(still) is not { } image) return null;
         try

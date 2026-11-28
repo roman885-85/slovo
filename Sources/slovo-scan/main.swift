@@ -101,8 +101,21 @@ if arguments.contains("--verse") {
 
 // Разборщик презентаций: вид слайда проверяется глазами, поэтому утилита
 // пишет каждый слайд картинкой.
+// Таблиці, діаграми й SmartArt — числами на пробній презентації (Scripts/make-graphics-pptx.py).
+if arguments.contains("--pptx-graphics") {
+    exit(runPresentationGraphicsCheck(args: arguments))
+}
+
 if arguments.contains("--pptx") {
     exit(runPresentationCheck(args: arguments))
+}
+
+// Те саме для переходів, анімації й morph: серії кадрів у папку.
+if arguments.contains("--pptx-bench") {
+    exit(runPresentationBench(args: arguments))
+}
+if arguments.contains("--pptx-play") {
+    exit(runPresentationPlayCheck(args: arguments))
 }
 
 if arguments.contains("--numbering") {

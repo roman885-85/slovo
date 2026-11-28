@@ -23,6 +23,12 @@ public interface IShowDocument : IDisposable
     SKImage? Render(int page, int height);
 }
 
+/// Документ показу — презентація PowerPoint: ядро, з якого програвач ефектів бере переходи, анімацію й медіа.
+public interface IPresentationDocument : IShowDocument
+{
+    PPTXDocument Document { get; }
+}
+
 public sealed class ShowModel
 {
     public enum Kind { Pictures, Presentation }
@@ -138,6 +144,17 @@ public sealed class ShowModel
     public SKImage? CurrentImage => Index is { } index && index < Pages.Count ? Image(index) : null;
 
     public string CurrentTitle => Index is { } index && index < Pages.Count ? Pages[index].Title : "";
+
+    /// Слайд презентації разом з документом — для показу з переходом, анімацією й медіа.
+    /// `null` — це картинка чи сторінка PDF.
+    public (PPTXDocument Document, int Slide)? PresentationSlide(int position)
+    {
+        if (position < 0 || position >= Pages.Count) return null;
+        var source = Pages[position].Source;
+        if (source.Picture != null || source.Document < 0 || source.Document >= _documents.Count) return null;
+        if (_documents[source.Document] is not IPresentationDocument presentation) return null;
+        return source.Page >= 0 && source.Page < presentation.Document.Count ? (presentation.Document, source.Page) : null;
+    }
 
     /// Знак поточної сторінки, сталий, доки відкрито той самий файл (номер у списку зсувається).
     public string? CurrentPageMark => Index is { } index ? PageMark(index) : null;

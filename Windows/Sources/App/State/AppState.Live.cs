@@ -162,11 +162,77 @@ public sealed partial class AppState
     /// Картинка в перегляді (вибрана на вкладці показу).
     public string? PreviewStill { get; private set; }
 
-    /// Сторінка показу з пам'яті (презентація): кадр — під ключем сторінки.
-    public void ShowStill(string key, SkiaSharp.SKImage image, string title = "")
+    // --- Кадри анімації слайда -----------------------------------------------------------
+    // Презентація з ефектами веде зал власними кадрами (перехід, кроки анімації, відео): сторінка в залі та
+    // сама (`LiveStill` — її знак), а що намальовано, лежить у сховищі кадрів під одним ключем. Так повернення
+    // перегляду до тієї самої сторінки (`SlideImageStore.Pin` під її знаком) не підміняє кадр у середині анімації.
+
+    const string StillFrameKey = "кадр-анімації";
+    bool _frameActive;
+    /// Скільки разів міняли кадр анімації: входить у відбиток вмісту залу, щоб кожен новий кадр малювався.
+    public int StillFrameRevision { get; private set; }
+    /// Лічильник змін того, що зал показує від показу (нова сторінка чи кадр): програвач ефектів пізнає по ньому,
+    /// чи зал ще його, а чи там уже інше.
+    public int StillSerial { get; private set; }
+    /// Новий кадр анімації в залі (без переходу).
+    public event Action? StillFrameChanged;
+    /// Анімація стала (кінець переходу чи кроку): веб-сторінкам час отримати кадр — кожен проміжний їм не шлемо.
+    public event Action? StillFrameSettled;
+
+    /// Ключ малюнка, що зараз у залі від показу: кадр анімації або сторінка (`null` — картинки в залі немає).
+    public string? LiveStillImageKey => LiveStill == null ? null : _frameActive ? StillFrameKey : LiveStill;
+
+    /// Те, що зараз показує зал від показу — для переходу від нього до нового слайда. Головний потік.
+    public SkiaSharp.SKImage? HallStillImage =>
+        IsLive && LiveStillImageKey is { } key ? SlideImageStore.Shared.Image(key) : null;
+
+    /// Новий кадр анімації слайда, що вже в залі (`settled` — анімація стала). Кадр віддається залу й живе в
+    /// сховищі: звільняє його сховище.
+    public void PushStillFrame(SkiaSharp.SKImage frame, bool settled = false)
     {
-        SlideImageStore.Shared.Pin(key, image);
-        ShowStill(key, title);
+        if (LiveStill == null) { frame.Dispose(); return; }
+        SlideImageStore.Shared.ReplaceFrame(StillFrameKey, frame);
+        _frameActive = true;
+        StillFrameRevision++;
+        StillSerial++;
+        StillFrameChanged?.Invoke();
+        if (settled) StillFrameSettled?.Invoke();
+    }
+
+    /// Сторінка слайда з переходом стає «тією, що в залі», а малюнок лишається попереднім до першого кадру переходу:
+    /// `keep` — копія того, що зараз у залі (кадр піде в сховище кадрів).
+    public void AnnounceStill(string mark, string title, SkiaSharp.SKImage keep)
+    {
+        LiveStillTitle = title;
+        if (!(IsLive && LiveStill == mark)) SlideFocus.Shared.DropForNewPage();
+        SlideImageStore.Shared.ReplaceFrame(StillFrameKey, keep);
+        _frameActive = true;
+        StillFrameRevision++;
+        StillSerial++;
+        LiveStill = mark;
+        StillTakesHall();
+        IsLive = true;
+        LiveSlide = Slide.Blank;
+        Journal.Say($"зал: слайд з переходом {mark}");
+        Signals.Shared.Send(Signals.Kind.Live);
+    }
+
+    /// Сторінка показу з пам'яті (презентація): кадр — під ключем сторінки. `asFrame` — слайд веде свою анімацію:
+    /// кадр лягає в сховище кадрів, а не під знак сторінки.
+    public void ShowStill(string key, SkiaSharp.SKImage image, string title = "", bool asFrame = false)
+    {
+        if (asFrame)
+        {
+            SlideImageStore.Shared.ReplaceFrame(StillFrameKey, image);
+            _frameActive = true;
+            StillFrameRevision++;
+        }
+        else
+        {
+            SlideImageStore.Shared.Pin(key, image);
+            _frameActive = false;
+        }
+        ShowStillCore(key, title);
     }
 
     /// Підпис того, що в залі від показу («Проповідь — Слайд 3») — для пульта.
@@ -183,11 +249,18 @@ public sealed partial class AppState
 
     public void ShowStill(string path, string title = "")
     {
+        _frameActive = false;
+        ShowStillCore(path, title);
+    }
+
+    void ShowStillCore(string path, string title)
+    {
         LiveStillTitle = title.Length > 0 ? title : Path.GetFileNameWithoutExtension(path);
         // Наближення стосується лише сторінки, на якій його зробили: інша (і та
         // сама після повернення) приходить цілою.
         if (!(IsLive && LiveStill == path)) SlideFocus.Shared.DropForNewPage();
         LiveStill = path;
+        StillSerial++;
         StillTakesHall();
         IsLive = true;
         LiveSlide = Slide.Blank;

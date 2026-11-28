@@ -27,7 +27,62 @@ namespace Slovo.Core;
 /// самий код.
 public static class PPTXRenderer
 {
-    public static SKBitmap? Image(PPTXDocument.Slide slide, PPTXDocument document, SizeD size)
+    /// Одна фігура з її станом анімації — що і як малювати.
+    public sealed class Layer
+    {
+        public PPTXDocument.Shape Shape;
+        public PPTXShapeState State;
+        public Layer(PPTXDocument.Shape shape, PPTXShapeState? state = null)
+        {
+            Shape = shape;
+            State = state ?? new PPTXShapeState();
+        }
+    }
+
+    /// Слайд у картинку. `state` — стан анімації (`PPTXTimeline.State`); без нього слайд малюється весь, як у
+    /// мініатюрі. `overlays` — кадри роликів за номером фігури: вони лягають замість афіші.
+    public static SKBitmap? Image(PPTXDocument.Slide slide, PPTXDocument document, SizeD size,
+                                  PPTXPlaybackState? state = null, IReadOnlyDictionary<int, SKBitmap>? overlays = null)
+    {
+        var layers = new List<Layer>();
+        var hidden = slide.HiddenInShow;
+        foreach (var shape in slide.Shapes)
+        {
+            var own = new PPTXShapeState();
+            if (state != null && !shape.IsDecoration)
+            {
+                own = Combined(state, shape);
+                // Значок звуку, схований під час показу (`display="0"`), малюється лише в мініатюрі.
+                if (hidden.Contains(shape.Id)) own.Visible = false;
+            }
+            layers.Add(new Layer(shape, own));
+        }
+        return Compose(new[] { (slide.Background, 1.0) }, layers, document, size, overlays);
+    }
+
+    /// Стан фігури з урахуванням груп, у яких вона стоїть.
+    internal static PPTXShapeState Combined(PPTXPlaybackState state, PPTXDocument.Shape shape)
+    {
+        // Копія: стан фігури лежить у словнику і міняти його тут не можна.
+        var result = state.Shapes.TryGetValue(shape.Id, out var own) ? own.Clone() : new PPTXShapeState();
+        foreach (var group in shape.Ancestry)
+        {
+            if (!state.Shapes.TryGetValue(group, out var outer)) continue;
+            result.Visible = result.Visible && outer.Visible;
+            result.Opacity *= outer.Opacity;
+            result.Dx += outer.Dx;
+            result.Dy += outer.Dy;
+            result.ScaleX *= outer.ScaleX;
+            result.ScaleY *= outer.ScaleY;
+            result.Rotation += outer.Rotation;
+            result.Reveal ??= outer.Reveal;
+        }
+        return result;
+    }
+
+    /// Складає кадр: фони (кілька — при перетіканні), потім шари по черзі.
+    public static SKBitmap? Compose(IEnumerable<(PPTXDocument.Fill Fill, double Alpha)> backgrounds, IReadOnlyList<Layer> layers,
+                                    PPTXDocument document, SizeD size, IReadOnlyDictionary<int, SKBitmap>? overlays = null)
     {
         var width = (int)Math.Round(size.Width, MidpointRounding.AwayFromZero);
         var height = (int)Math.Round(size.Height, MidpointRounding.AwayFromZero);
@@ -39,29 +94,122 @@ public static class PPTXRenderer
         // прямокутник замість нього читався б як поломка.
         canvas.Clear(SKColors.White);
         var full = new SKRect(0, 0, (float)size.Width, (float)size.Height);
-        DrawFill(slide.Background, full, document, canvas, size);
-
-        foreach (var shape in slide.Shapes)
+        foreach (var (fill, alpha) in backgrounds)
         {
-            var rect = SKRect.Create((float)(shape.Frame.X * size.Width), (float)(shape.Frame.Y * size.Height),
-                                     (float)(shape.Frame.Width * size.Width), (float)(shape.Frame.Height * size.Height));
-            canvas.Save();
-            if (shape.Rotation != 0 || shape.FlipH || shape.FlipV)
-            {
-                canvas.Translate(rect.MidX, rect.MidY);
-                if (shape.Rotation != 0) canvas.RotateDegrees((float)shape.Rotation);
-                if (shape.FlipH || shape.FlipV) canvas.Scale(shape.FlipH ? -1 : 1, shape.FlipV ? -1 : 1);
-                canvas.Translate(-rect.MidX, -rect.MidY);
-            }
-            DrawShape(shape, rect, document, canvas, size);
-            DrawParagraphs(shape.Paragraphs, rect, canvas, size, shape.Anchor, shape.FontScale, shape.Autofit, shape.TextShadow);
-            canvas.Restore();
+            var a = Math.Max(0, Math.Min(1, alpha));
+            // Напівпрозорий фон (перетікання morph) — прозорістю на малюванні, а не прозорим шаром на весь кадр.
+            using (Faded(a)) DrawFill(fill, full, document, canvas, size);
         }
+
+        foreach (var layer in layers) DrawLayer(layer, document, canvas, size, overlays);
         canvas.Flush();
         return bitmap;
     }
 
+    private static void DrawLayer(Layer layer, PPTXDocument document, SKCanvas canvas, SizeD size,
+                                  IReadOnlyDictionary<int, SKBitmap>? overlays)
+    {
+        var shape = layer.Shape;
+        var state = layer.State;
+        if (!state.Visible || !(state.Opacity > 0.001) || !(state.ScaleX > 0.0001) || !(state.ScaleY > 0.0001)) return;
+
+        var rect = SKRect.Create((float)(shape.Frame.X * size.Width), (float)(shape.Frame.Y * size.Height),
+                                 (float)(shape.Frame.Width * size.Width), (float)(shape.Frame.Height * size.Height));
+        canvas.Save();
+
+        // Рух, масштаб і поворот анімації — навколо центру фігури.
+        if (state.Dx != 0 || state.Dy != 0 || state.ScaleX != 1 || state.ScaleY != 1 || state.Rotation != 0)
+        {
+            canvas.Translate((float)(state.Dx * size.Width + rect.MidX), (float)(state.Dy * size.Height + rect.MidY));
+            if (state.Rotation != 0) canvas.RotateDegrees((float)state.Rotation);
+            canvas.Scale((float)state.ScaleX, (float)state.ScaleY);
+            canvas.Translate(-rect.MidX, -rect.MidY);
+        }
+        if (state.Reveal is { } reveal)
+        {
+            var inflated = SKRect.Create(rect.Left - 1, rect.Top - 1, rect.Width + 2, rect.Height + 2);
+            using var region = PPTXMasks.Region(reveal.Mask, reveal.Progress, inflated);
+            if (reveal.Leaving)
+            {
+                // Видно все, що ЗА межами відкритого: велика рамка мінус відкрите.
+                using var outside = new SKPath();
+                outside.AddRect(SKRect.Create(rect.Left - (float)size.Width, rect.Top - (float)size.Height,
+                                              rect.Width + 2 * (float)size.Width, rect.Height + 2 * (float)size.Height));
+                using var visible = outside.Op(region, SKPathOp.Difference);
+                canvas.ClipPath(visible ?? outside, SKClipOperation.Intersect, true);
+            }
+            else
+            {
+                canvas.ClipPath(region, SKClipOperation.Intersect, true);
+            }
+        }
+        // Прозорість усієї фігури разом: шаром лише тоді, коли в ній і заливка (чи обведення), і текст — інакше
+        // текст просвічував би крізь свою ж заливку. Решті досить прозорості на малюванні: прозорий шар на кожну
+        // фігуру коштує десятки мілісекунд, а morph малює їх сотнями. Шар — лише навколо фігури, не на весь кадр.
+        var opacity = Math.Max(0, Math.Min(1, state.Opacity));
+        var grouped = opacity < 0.999;
+        var hasBody = shape.Fill is not PPTXDocument.Fill.NoneCase || (shape.StrokeColor != null && shape.StrokeWidth > 0);
+        var needsLayer = grouped && hasBody && shape.Paragraphs.Count > 0;
+        if (needsLayer)
+        {
+            var margin = Math.Max(rect.Width, rect.Height) * 0.1f + 8;
+            using var layerPaint = new SKPaint { Color = new SKColor(255, 255, 255, (byte)Math.Round(opacity * 255)) };
+            canvas.SaveLayer(SKRect.Create(rect.Left - margin, rect.Top - margin, rect.Width + 2 * margin, rect.Height + 2 * margin), layerPaint);
+        }
+        using var fade = grouped && !needsLayer ? Faded(opacity) : null;
+
+        canvas.Save();
+        if (shape.Rotation != 0 || shape.FlipH || shape.FlipV)
+        {
+            canvas.Translate(rect.MidX, rect.MidY);
+            if (shape.Rotation != 0) canvas.RotateDegrees((float)shape.Rotation);
+            if (shape.FlipH || shape.FlipV) canvas.Scale(shape.FlipH ? -1 : 1, shape.FlipV ? -1 : 1);
+            canvas.Translate(-rect.MidX, -rect.MidY);
+        }
+        SKBitmap? overlay = null;
+        if (shape.IsVideo && overlays != null) overlays.TryGetValue(shape.Id, out overlay);
+        DrawShape(shape, rect, document, canvas, size, overlay);
+        DrawParagraphs(shape.Paragraphs, rect, canvas, size, shape.Anchor, shape.FontScale, shape.Autofit, shape.TextShadow, state.Paragraphs, shape.Insets);
+        canvas.Restore();
+
+        if (needsLayer) canvas.Restore();
+        canvas.Restore();
+    }
+
+    /// На скільки зараз прозоро малюється (0 — як є): ефекти знімають непрозорість фігур, і кожна заливка, обведення,
+    /// картинка й літера множать свою прозорість на це число (на Mac — `context.setAlpha`). Свій на кожен потік.
+    [ThreadStatic] private static double transparency;
+
+    private static double DrawAlpha => 1 - transparency;
+
+    /// Прозорість `alpha` на час малювання: `using (Faded(0.5)) …`.
+    private static IDisposable? Faded(double alpha)
+    {
+        var clamped = Math.Max(0, Math.Min(1, alpha));
+        if (clamped >= 0.999) return null;
+        var before = transparency;
+        transparency = 1 - DrawAlpha * clamped;
+        return new Restore(() => transparency = before);
+    }
+
+    private sealed class Restore : IDisposable
+    {
+        private readonly Action action;
+        public Restore(Action action) { this.action = action; }
+        public void Dispose() => action();
+    }
+
+    private static byte AlphaByte => (byte)Math.Round(Math.Max(0, Math.Min(1, DrawAlpha)) * 255);
+
+    /// Колір паперу малювання з урахуванням прозорості ефекту — для картинок.
+    private static SKColor ImageTint => new(255, 255, 255, AlphaByte);
+
     private static SKColor Color(SlideStyle.RGBA color) => new(
+        (byte)Math.Round(Math.Clamp(color.Red, 0, 1) * 255), (byte)Math.Round(Math.Clamp(color.Green, 0, 1) * 255),
+        (byte)Math.Round(Math.Clamp(color.Blue, 0, 1) * 255), (byte)Math.Round(Math.Clamp(color.Alpha * DrawAlpha, 0, 1) * 255));
+
+    /// Колір без прозорості ефекту: тінь сама виводиться з уже прозорого вмісту.
+    private static SKColor ColorRaw(SlideStyle.RGBA color) => new(
         (byte)Math.Round(Math.Clamp(color.Red, 0, 1) * 255), (byte)Math.Round(Math.Clamp(color.Green, 0, 1) * 255),
         (byte)Math.Round(Math.Clamp(color.Blue, 0, 1) * 255), (byte)Math.Round(Math.Clamp(color.Alpha, 0, 1) * 255));
 
@@ -80,14 +228,14 @@ public static class PPTXRenderer
         }
         // Розмиття CG ≈ два сигми гаусового розмиття.
         var sigma = (float)(shadow.Blur * size.Height / 2);
-        return SKImageFilter.CreateDropShadow(dx, dy, sigma, sigma, Color(shadow.Color));
+        return SKImageFilter.CreateDropShadow(dx, dy, sigma, sigma, ColorRaw(shadow.Color));
     }
 
     /// Фігура: заливка своєю формою і обведення поверх неї.
     ///
     /// Форма важлива: кружечком у презентаціях обводять слово в рядку, і залитий
     /// прямокутник на його місці закриває собою те, заради чого його й малювали.
-    private static void DrawShape(PPTXDocument.Shape shape, SKRect rect, PPTXDocument document, SKCanvas canvas, SizeD size)
+    private static void DrawShape(PPTXDocument.Shape shape, SKRect rect, PPTXDocument document, SKCanvas canvas, SizeD size, SKBitmap? overlay = null)
     {
         using var path = new SKPath();
         switch (shape.Outline)
@@ -103,13 +251,24 @@ public static class PPTXRenderer
                 path.MoveTo(rect.Left, rect.Top);
                 path.LineTo(rect.Right, rect.Bottom);
                 break;
+            case PPTXDocument.Outline.Polygon:
+                // Свій многокутник: вершини в частках рамки. Незамкнена ламана лише обводиться (лінія ряду діаграми).
+                for (var index = 0; index < shape.Points.Count; index++)
+                {
+                    var point = shape.Points[index];
+                    var x = (float)(rect.Left + point.X * rect.Width);
+                    var y = (float)(rect.Top + point.Y * rect.Height);
+                    if (index == 0) path.MoveTo(x, y); else path.LineTo(x, y);
+                }
+                if (shape.Closed) path.Close();
+                break;
             default:
                 path.AddRect(rect);
                 break;
         }
 
         // Тінь під фігурою чи картинкою.
-        var hasContent = shape.Fill is PPTXDocument.Fill.Picture or PPTXDocument.Fill.Solid or PPTXDocument.Fill.GradientCase;
+        var hasContent = overlay != null || shape.Fill is PPTXDocument.Fill.Picture or PPTXDocument.Fill.Solid or PPTXDocument.Fill.GradientCase;
         if (hasContent)
         {
             canvas.Save();
@@ -119,21 +278,37 @@ public static class PPTXRenderer
                 using var layer = new SKPaint { ImageFilter = ShadowFilter(canvas, shadow, size) };
                 canvas.SaveLayer(layer);
             }
-            switch (shape.Fill)
+            if (overlay != null)
             {
-                case PPTXDocument.Fill.Picture picture:
-                    DrawPicture(picture.Part, shape.Crop, rect, document, canvas);
-                    break;
-                case PPTXDocument.Fill.Solid solid:
-                    using (var paint = new SKPaint { Color = Color(solid.Color), IsAntialias = true, Style = SKPaintStyle.Fill })
-                        canvas.DrawPath(path, paint);
-                    break;
-                case PPTXDocument.Fill.GradientCase gradient:
-                    DrawGradient(gradient.Gradient, rect, canvas);
-                    break;
+                // Кадр ролика замість афіші — розтягнутий на рамку фігури.
+                using var paint = new SKPaint { FilterQuality = SKFilterQuality.Medium, Color = ImageTint };
+                canvas.DrawBitmap(overlay, rect, paint);
+            }
+            else
+            {
+                switch (shape.Fill)
+                {
+                    case PPTXDocument.Fill.Picture picture:
+                        DrawPicture(picture.Part, shape.Crop, rect, document, canvas);
+                        break;
+                    case PPTXDocument.Fill.Solid solid:
+                        using (var paint = new SKPaint { Color = Color(solid.Color), IsAntialias = true, Style = SKPaintStyle.Fill })
+                            canvas.DrawPath(path, paint);
+                        break;
+                    case PPTXDocument.Fill.GradientCase gradient:
+                        DrawGradient(gradient.Gradient, rect, canvas);
+                        break;
+                }
             }
             if (shape.Shadow != null) canvas.Restore();
             canvas.Restore();
+        }
+
+        if (shape.IsVideo && overlay == null)
+        {
+            var hasPoster = false;
+            if (shape.Fill is PPTXDocument.Fill.Picture poster) hasPoster = document.Image(poster.Part) != null;
+            if (!hasPoster) DrawVideoPlate(rect, canvas);
         }
 
         if (shape.StrokeColor is { } stroke && shape.StrokeWidth > 0)
@@ -145,8 +320,29 @@ public static class PPTXRenderer
                 Style = SKPaintStyle.Stroke,
                 StrokeWidth = (float)Math.Max(1, shape.StrokeWidth * size.Height),
             };
+            if (shape.Outline == PPTXDocument.Outline.Polygon)
+            {
+                paint.StrokeJoin = SKStrokeJoin.Round;
+                paint.StrokeCap = SKStrokeCap.Round;
+            }
             canvas.DrawPath(path, paint);
         }
+    }
+
+    /// Ролик без афіші: темна плашка й знак «грати» посередині.
+    private static void DrawVideoPlate(SKRect rect, SKCanvas canvas)
+    {
+        using var plate = new SKPaint { Color = new SKColor(0x1B, 0x1B, 0x1B, AlphaByte), Style = SKPaintStyle.Fill };
+        canvas.DrawRect(rect, plate);
+        var size = Math.Min(rect.Width, rect.Height) * 0.28f;
+        float cx = rect.MidX, cy = rect.MidY;
+        using var triangle = new SKPath();
+        triangle.MoveTo(cx - size * 0.35f, cy - size * 0.5f);
+        triangle.LineTo(cx - size * 0.35f, cy + size * 0.5f);
+        triangle.LineTo(cx + size * 0.55f, cy);
+        triangle.Close();
+        using var mark = new SKPaint { Color = new SKColor(255, 255, 255, AlphaByte), IsAntialias = true, Style = SKPaintStyle.Fill };
+        canvas.DrawPath(triangle, mark);
     }
 
     // ── Заливка ─────────────────────────────────────────────────────────────
@@ -262,35 +458,15 @@ public static class PPTXRenderer
     private static void DrawTexture(string part, double? tileScale, PPTXDocument.Duotone? duotone, SKRect rect,
                                     PPTXDocument document, SKCanvas canvas)
     {
-        using var source = document.Image(part);
+        // Картинка з кешу документа — спільна, звільняти її не можна.
+        var source = document.Image(part);
         if (source == null) return;
-        var image = source;
-        SKBitmap? toned = null;
-        if (duotone is { } tone)
-        {
-            toned = new SKBitmap(source.Width, source.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
-            var dark = tone.Dark;
-            var light = tone.Light;
-            for (var y = 0; y < source.Height; y++)
-            {
-                for (var x = 0; x < source.Width; x++)
-                {
-                    var pixel = source.GetPixel(x, y);
-                    var luminance = (0.2126 * pixel.Red + 0.7152 * pixel.Green + 0.0722 * pixel.Blue) / 255.0;
-                    var mixed = new SlideStyle.RGBA(dark.Red + (light.Red - dark.Red) * luminance,
-                                                    dark.Green + (light.Green - dark.Green) * luminance,
-                                                    dark.Blue + (light.Blue - dark.Blue) * luminance,
-                                                    (dark.Alpha + (light.Alpha - dark.Alpha) * luminance) * pixel.Alpha / 255.0);
-                    toned.SetPixel(x, y, Color(mixed));
-                }
-            }
-            image = toned;
-        }
-        try
+        // Дуотон рахується раз на документ (анімація малює слайд тридцять разів на секунду).
+        var image = duotone is { } tone ? document.Duotoned(part, tone, Color) ?? source : source;
         {
             canvas.Save();
             canvas.ClipRect(rect);
-            using var paint = new SKPaint { FilterQuality = SKFilterQuality.None };
+            using var paint = new SKPaint { FilterQuality = SKFilterQuality.None, Color = ImageTint };
             // Як на Mac: CG кладе картинку низом догори, і текстура лягає
             // віддзеркаленою — у ній низ від верху не відрізнити.
             void DrawMirrored(SKRect place)
@@ -319,10 +495,6 @@ public static class PPTXRenderer
             }
             canvas.Restore();
         }
-        finally
-        {
-            toned?.Dispose();
-        }
     }
 
     /// Картинка в рамку, з обрізкою, якщо її задано.
@@ -331,7 +503,7 @@ public static class PPTXRenderer
     /// без неї на слайд потрапляє вся картинка цілком, а потрібен був куток.
     private static void DrawPicture(string part, PPTXDocument.Crop crop, SKRect rect, PPTXDocument document, SKCanvas canvas)
     {
-        using var image = document.Image(part);
+        var image = document.Image(part);
         if (image == null) return;
         var source = SKRect.Create(0, 0, image.Width, image.Height);
         if (!crop.IsEmpty)
@@ -352,7 +524,7 @@ public static class PPTXRenderer
         // Раніше картинка вписувалася цілком, і з боків лишалися білі поля з
         // чорною обвідкою — власник: «частини інформації немає, елементи
         // спотворені».
-        using var paint = new SKPaint { FilterQuality = Quality(source, rect, canvas), IsAntialias = true };
+        using var paint = new SKPaint { FilterQuality = Quality(source, rect, canvas), IsAntialias = true, Color = ImageTint };
         canvas.DrawBitmap(image, source, rect, paint);
     }
 
@@ -368,10 +540,12 @@ public static class PPTXRenderer
     // ── Текст ───────────────────────────────────────────────────────────────
 
     private static void DrawParagraphs(List<PPTXDocument.Paragraph> paragraphs, SKRect rect, SKCanvas canvas, SizeD size,
-                                       string anchor, double fontScale, string autofit = "none", PPTXDocument.Shadow? shadow = null)
+                                       string anchor, double fontScale, string autofit = "none", PPTXDocument.Shadow? shadow = null,
+                                       Dictionary<int, PPTXShapeState.ParagraphState>? states = null,
+                                       double[]? insets = null)
     {
         if (paragraphs.Count == 0) return;
-        var text = Attributed(paragraphs, size.Height, fontScale);
+        var text = Attributed(paragraphs, size.Height, fontScale, states);
         TextLayout? layout = null;
         try
         {
@@ -381,8 +555,20 @@ public static class PPTXRenderer
             // Внутрішні поля напису в PowerPoint за умовчанням 0,1 і 0,05 дюйма;
             // у частках полотна це приблизно один відсоток — так текст не липне до
             // краю рамки, як і в самому PowerPoint.
+            // Свої поля (клітинка таблиці, блок SmartArt, підпис діаграми) — `[ліве, верхнє, праве, нижнє]` у частках полотна.
             var padded = rect;
-            padded.Inflate(-(float)(size.Width * 0.006), -(float)(size.Height * 0.006));
+            if (insets is { Length: 4 })
+            {
+                var insetLeft = (float)(insets[0] * size.Width);
+                var insetTop = (float)(insets[1] * size.Height);
+                var insetRight = (float)(insets[2] * size.Width);
+                var insetBottom = (float)(insets[3] * size.Height);
+                padded = new SKRect(rect.Left + insetLeft, rect.Top + insetTop, rect.Right - insetRight, rect.Bottom - insetBottom);
+            }
+            else
+            {
+                padded.Inflate(-(float)(size.Width * 0.006), -(float)(size.Height * 0.006));
+            }
             if (!(padded.Width > 1) || !(padded.Height > 1)) return;
 
             // Текст у рамку не вміщається — стискаємо лише тоді, коли так робить
@@ -400,7 +586,7 @@ public static class PPTXRenderer
                 guardCount += 1;
                 layout.Dispose();
                 foreach (var paragraph in text) paragraph.Dispose();
-                text = Attributed(paragraphs, size.Height, scale);
+                text = Attributed(paragraphs, size.Height, scale, states);
                 layout = TextLayout.Make(text, padded.Width);
             }
 
@@ -453,15 +639,21 @@ public static class PPTXRenderer
 
     private sealed record StyledRun(string Text, SKPaint Paint, bool Underline);
 
-    private static List<StyledParagraph> Attributed(List<PPTXDocument.Paragraph> paragraphs, double canvasHeight, double scale = 1)
+    private static List<StyledParagraph> Attributed(List<PPTXDocument.Paragraph> paragraphs, double canvasHeight, double scale = 1,
+                                                    Dictionary<int, PPTXShapeState.ParagraphState>? states = null)
     {
         // Кегль записано в пунктах для слайда його власного розміру. Полотно
         // буває будь-яким, тому переводимо через висоту: слайд PowerPoint —
         // це 7,5 дюйма, тобто 540 пунктів.
         var pointsPerCanvas = canvasHeight / 540;
         var result = new List<StyledParagraph>();
-        foreach (var paragraph in paragraphs)
+        for (var paragraphIndex = 0; paragraphIndex < paragraphs.Count; paragraphIndex++)
         {
+            var paragraph = paragraphs[paragraphIndex];
+            // Абзац, якого ще не показав ефект, лишається на місці, але прозорий — як у PowerPoint.
+            var factor = states != null && states.TryGetValue(paragraphIndex, out var paragraphState)
+                ? (paragraphState.Visible ? paragraphState.Opacity : 0) : 1;
+            SlideStyle.RGBA Tint(SlideStyle.RGBA color) => factor >= 0.999 ? color : color with { Alpha = color.Alpha * factor };
             var style = new StyledParagraph { Alignment = paragraph.Alignment };
             // Відступи з `marL`/`indent`; коли їх нема — за рівнем списку.
             var head = paragraph.MarginLeft * pointsPerCanvas;
@@ -487,7 +679,7 @@ public static class PPTXRenderer
                 // шрифтом у 12 пунктів, як виходило доти (крапка замість галочки).
                 var points = lead.Size * pointsPerCanvas * scale * (paragraph.BulletSize ?? 1);
                 var mark = BulletText(bullet, paragraph.BulletFont);
-                var paint = MakePaint(mark.Font ?? lead.FontName, Math.Max(4, points), false, false, paragraph.BulletColor ?? lead.Color);
+                var paint = MakePaint(mark.Font ?? lead.FontName, Math.Max(4, points), false, false, Tint(paragraph.BulletColor ?? lead.Color));
                 // Після маркера — табуляція до лівого відступу тексту.
                 style.TabStops = [(float)head];
                 // Великий маркер буває ширший за свій відступ (стрілка кеглем
@@ -501,7 +693,7 @@ public static class PPTXRenderer
             foreach (var run in paragraph.Runs)
             {
                 var points = run.Size * pointsPerCanvas * scale;
-                style.Runs.Add(new StyledRun(run.Text, MakePaint(run.FontName, Math.Max(4, points), run.IsBold, run.IsItalic, run.Color), run.IsUnderlined));
+                style.Runs.Add(new StyledRun(run.Text, MakePaint(run.FontName, Math.Max(4, points), run.IsBold, run.IsItalic, Tint(run.Color)), run.IsUnderlined));
             }
             result.Add(style);
         }

@@ -29,7 +29,7 @@ namespace Slovo.Core;
 /// Одиниця довжини в OOXML — EMU: 914 400 на дюйм, 12 700 на пункт. Усе, що
 /// приходить із файла, переводиться в частки полотна, і далі слайд малюється в
 /// будь-якому розмірі: і в передпоказ, і на проектор, і в трансляцію.
-public sealed class PPTXDocument
+public sealed partial class PPTXDocument
 {
     public sealed class Failure : Exception
     {
@@ -38,7 +38,35 @@ public sealed class PPTXDocument
     }
 
     /// Один слайд: фон і те, що на ньому стоїть.
-    public sealed record Slide(Fill Background, IReadOnlyList<Shape> Shapes);
+    public sealed record Slide(Fill Background, IReadOnlyList<Shape> Shapes)
+    {
+        /// Як слайд змінює попередній (`<p:transition>`).
+        public PPTXTransition Transition { get; init; } = PPTXTransition.Cut;
+        /// Анімація об'єктів у слайді (`<p:timing>`).
+        public PPTXTimeline Timeline { get; init; } = PPTXTimeline.Empty;
+
+        private IReadOnlySet<int>? hiddenInShow;
+        /// Фігури, які під час показу не малюються (`display="0"` у вузлі звуку: значок звуку «сховати під час показу»).
+        /// Ролика це не стосується: його рамка — і є картинка, сховати її означало б показати порожнечу.
+        public IReadOnlySet<int> HiddenInShow => hiddenInShow ??= Timeline.Media
+            .Where(node => node.HiddenInShow && !Shapes.Any(shape => shape.Id == node.ShapeID && shape.IsVideo))
+            .Select(node => node.ShapeID).ToHashSet();
+    }
+
+    /// Вставлений звук чи ролик: де лежать байти й як грати.
+    public sealed record Media(Media.MediaKind Kind)
+    {
+        public enum MediaKind { Video, Audio }
+        /// Ім'я частини архіву з даними (`ppt/media/media1.mp4`); `null` — зовнішнє посилання.
+        public string? Part { get; init; }
+        /// Зовнішній файл чи адреса (`TargetMode="External"`), якщо даних у файлі немає.
+        public string? Link { get; init; }
+        /// Обрізка в секундах (`p14:trim`).
+        public double TrimStart { get; init; }
+        public double? TrimEnd { get; init; }
+        public double FadeIn { get; init; }
+        public double FadeOut { get; init; }
+    }
 
     /// Дуотон текстури: темні пікселі → перший колір, світлі → другий.
     public readonly record struct Duotone(SlideStyle.RGBA Dark, SlideStyle.RGBA Light);
@@ -84,7 +112,12 @@ public sealed class PPTXDocument
 
     /// Форма фігури. У презентаціях проповідей трапляються рівно ці:
     /// прямокутник, заокруглений прямокутник, овал і лінія.
-    public enum Outline { Rectangle, RoundedRectangle, Ellipse, Line }
+    public enum Outline
+    {
+        Rectangle, RoundedRectangle, Ellipse, Line,
+        /// Своя форма з `Shape.Points`: стрілки SmartArt, частки круга діаграми, ламані ліній і ліній сітки.
+        Polygon,
+    }
 
     /// Тінь — `<a:outerShdw>`: зсув і розмиття в частках висоти полотна,
     /// колір із прозорістю. Буває у фігури й картинки (своя або зі стилю
@@ -137,6 +170,28 @@ public sealed class PPTXDocument
         public Shadow? Shadow;
         /// Тінь тексту в ній.
         public Shadow? TextShadow;
+        /// Вставлений ролик (`videoFile`, `quickTimeFile`): без кадра-афіші малюємо темну плашку
+        /// зі знаком «грати», як PowerPoint.
+        public bool IsVideo;
+        /// Номер фігури (`cNvPr id`) — на нього посилається анімація.
+        public int Id;
+        public string Name = "";
+        /// Номери груп, у яких фігура стоїть (від зовнішньої до внутрішньої): ефект на групу діє й на неї.
+        public List<int> Ancestry = new();
+        /// Прикраса зі зразка чи розмітки: її номери з номерами слайда не пов'язані.
+        public bool IsDecoration;
+        /// Вставлений звук чи ролик.
+        public Media? Media;
+        /// Поля тексту в частках ширини (ліве, праве) і висоти (верхнє, нижнє) полотна: `[ліве, верхнє, праве, нижнє]`.
+        /// `null` — звичайні поля напису. Клітинки таблиць і блоки SmartArt мають свої.
+        public double[]? Insets;
+        /// Вершини `Outline.Polygon` у частках рамки фігури (0…1).
+        public List<PointD> Points = new();
+        /// Замкнена ламана: частка круга — так, лінія ряду діаграми — ні (вона лише обводиться).
+        public bool Closed = true;
+
+        /// Копія для перетікання (morph): фігури двох слайдів міняють місце, обрізку й колір не вдруге.
+        public Shape Clone() => (Shape)MemberwiseClone();
     }
 
     public sealed class Paragraph
@@ -256,15 +311,115 @@ public sealed class PPTXDocument
         catch (ZipParts.Failure) { return null; }
     }
 
-    /// Картинка частини архіву — її просить малювання.
+    /// Картинка частини архіву — її просить малювання. Розкодовану тримаємо: анімація малює слайд
+    /// тридцять разів на секунду, і розкодовувати велику картинку щоразу — це секунди на кадр.
+    /// Завеликі стискаємо до 2560 точок по довшому боку — на екрані 1080 вона більшою не потрібна.
+    /// Повертається СПІЛЬНИЙ малюнок: звільняти його не можна, він живе, поки живе документ.
     public SKBitmap? Image(string part)
     {
-        byte[]? bytes;
-        try { bytes = archive.Part(part); }
-        catch (ZipParts.Failure) { return null; }
-        if (bytes == null) return null;
-        try { return SKBitmap.Decode(bytes); }
-        catch (Exception) { return null; }
+        lock (cacheLock)
+        {
+            if (imageCache.TryGetValue(part, out var cached)) return cached;
+            SKBitmap? decoded = null;
+            try
+            {
+                var bytes = archive.Part(part);
+                if (bytes != null) decoded = Decode(bytes);
+            }
+            catch (ZipParts.Failure) { decoded = null; }
+            catch (Exception) { decoded = null; }
+            imageCache[part] = decoded;
+            // Пам'ять не безмежна: найстаріші розкодовані картинки забуваємо (без Dispose — їх може малювати
+            // потік кадрів; зайве зніме збирач сміття).
+            if (decoded != null)
+            {
+                imageOrder.Add(part);
+                imageBytes += (long)decoded.ByteCount;
+                while (imageBytes > MaxCachedBytes && imageOrder.Count > 1)
+                {
+                    var oldest = imageOrder[0];
+                    imageOrder.RemoveAt(0);
+                    if (imageCache.Remove(oldest, out var dropped) && dropped != null) imageBytes -= dropped.ByteCount;
+                }
+            }
+            return decoded;
+        }
+    }
+
+    private const int MaxLongSide = 2560;
+    private const long MaxCachedBytes = 700L * 1024 * 1024;
+    private readonly object cacheLock = new();
+    private readonly Dictionary<string, SKBitmap?> imageCache = new(StringComparer.Ordinal);
+    private readonly List<string> imageOrder = new();
+    private long imageBytes;
+    private readonly Dictionary<(string, Duotone), SKBitmap> toneCache = new();
+
+    private static SKBitmap? Decode(byte[] bytes)
+    {
+        using var codec = SKCodec.Create(SKData.CreateCopy(bytes));
+        if (codec == null) return SKBitmap.Decode(bytes);
+        var info = codec.Info;
+        var longSide = Math.Max(info.Width, info.Height);
+        SKBitmap? bitmap;
+        if (longSide > MaxLongSide)
+        {
+            // JPEG вміє розкодовуватися одразу меншим (1/2, 1/4, 1/8) — не вантажимо в пам'ять сто мегапікселів.
+            var scaled = codec.GetScaledDimensions((float)MaxLongSide / longSide);
+            bitmap = SKBitmap.Decode(codec, new SKImageInfo(scaled.Width, scaled.Height, SKColorType.Bgra8888, SKAlphaType.Premul));
+            if (bitmap != null && Math.Max(bitmap.Width, bitmap.Height) > MaxLongSide)
+            {
+                var ratio = (double)MaxLongSide / Math.Max(bitmap.Width, bitmap.Height);
+                var small = bitmap.Resize(new SKImageInfo(Math.Max(1, (int)Math.Round(bitmap.Width * ratio)),
+                                                          Math.Max(1, (int)Math.Round(bitmap.Height * ratio)),
+                                                          SKColorType.Bgra8888, SKAlphaType.Premul), SKFilterQuality.High);
+                if (small != null)
+                {
+                    bitmap.Dispose();
+                    bitmap = small;
+                }
+            }
+            return bitmap;
+        }
+        return SKBitmap.Decode(codec, new SKImageInfo(info.Width, info.Height, SKColorType.Bgra8888, SKAlphaType.Premul));
+    }
+
+    /// Текстура з дуотоном — рахується раз на документ і пам'ятається.
+    internal SKBitmap? Duotoned(string part, Duotone tone, Func<SlideStyle.RGBA, SKColor> color)
+    {
+        var source = Image(part);
+        if (source == null) return null;
+        lock (cacheLock)
+        {
+            if (toneCache.TryGetValue((part, tone), out var ready)) return ready;
+            var toned = new SKBitmap(source.Width, source.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+            var dark = tone.Dark;
+            var light = tone.Light;
+            for (var y = 0; y < source.Height; y++)
+            {
+                for (var x = 0; x < source.Width; x++)
+                {
+                    var pixel = source.GetPixel(x, y);
+                    var luminance = (0.2126 * pixel.Red + 0.7152 * pixel.Green + 0.0722 * pixel.Blue) / 255.0;
+                    var mixed = new SlideStyle.RGBA(dark.Red + (light.Red - dark.Red) * luminance,
+                                                    dark.Green + (light.Green - dark.Green) * luminance,
+                                                    dark.Blue + (light.Blue - dark.Blue) * luminance,
+                                                    (dark.Alpha + (light.Alpha - dark.Alpha) * luminance) * pixel.Alpha / 255.0);
+                    toned.SetPixel(x, y, color(mixed));
+                }
+            }
+            toneCache[(part, tone)] = toned;
+            return toned;
+        }
+    }
+
+    /// Дані вставленого звуку чи ролика — з архіву.
+    public byte[]? MediaData(string part)
+    {
+        lock (cacheLock)
+        {
+            try { return archive.Part(part); }
+            catch (ZipParts.Failure) { return null; }
+        }
     }
 
     // ── Розбір одного слайда ────────────────────────────────────────────────
@@ -308,7 +463,25 @@ public sealed class PPTXDocument
         }
         if (First(root, ".//*[local-name()='spTree']") is { } slideTree)
             Collect(slideTree, shapes, relations, part, layout?.Root, master?.Root, null);
-        return new Slide(background, shapes);
+        return new Slide(background, shapes)
+        {
+            Transition = PPTXTransition.Read(root),
+            Timeline = PPTXTimeline.Read(root),
+        };
+    }
+
+    /// Номер і ім'я фігури: `p:nvSpPr/p:cNvPr`, `p:nvPicPr/p:cNvPr`, `p:nvGrpSpPr/p:cNvPr`.
+    private static int ShapeID(XmlElement element) =>
+        SwiftText.ParseInt(Attr(NvProperties(element), "id")) ?? 0;
+
+    private static string ShapeName(XmlElement element) => Attr(NvProperties(element), "name") ?? "";
+
+    private static XmlElement? NvProperties(XmlElement element)
+    {
+        foreach (var child in element.ChildNodes.OfType<XmlElement>())
+            if (child.LocalName.StartsWith("nv", StringComparison.Ordinal) && child.ChildNodes.OfType<XmlElement>().FirstOrDefault(c => c.LocalName == "cNvPr") is { } found)
+                return found;
+        return null;
     }
 
     /// Перерахунок місця всередині групи.
@@ -317,7 +490,7 @@ public sealed class PPTXDocument
     /// яких числах записано дітей, а `<a:off>` і `<a:ext>` — куди цю групу
     /// поставлено на слайді. Без перерахунку фігури з групи їдуть за край:
     /// їхні числа стосуються іншої сітки.
-    private readonly record struct GroupTransform(double ChildX, double ChildY, double ChildWidth, double ChildHeight,
+    internal readonly record struct GroupTransform(double ChildX, double ChildY, double ChildWidth, double ChildHeight,
                                                   double PlacedX, double PlacedY, double PlacedWidth, double PlacedHeight)
     {
         public RectD Apply(RectD box)
@@ -332,7 +505,8 @@ public sealed class PPTXDocument
     /// `decorationsOnly` — зі зразка чи розмітки: беремо лише те, що не є
     /// заповнювачем.
     private void Collect(XmlElement tree, List<Shape> shapes, Dictionary<string, string> relations, string part,
-                         XmlElement? layout, XmlElement? master, GroupTransform? transform, bool decorationsOnly = false)
+                         XmlElement? layout, XmlElement? master, GroupTransform? transform, bool decorationsOnly = false,
+                         List<int>? groups = null)
     {
         foreach (var element in tree.ChildNodes.OfType<XmlElement>())
         {
@@ -357,6 +531,10 @@ public sealed class PPTXDocument
                             shape.Frame = new RectD(moved.X / CanvasSize.Width, moved.Y / CanvasSize.Height,
                                                     moved.Width / CanvasSize.Width, moved.Height / CanvasSize.Height);
                         }
+                        shape.Id = ShapeID(element);
+                        shape.Name = ShapeName(element);
+                        shape.Ancestry = groups != null ? new List<int>(groups) : new List<int>();
+                        shape.IsDecoration = decorationsOnly;
                         shapes.Add(shape);
                     }
                     break;
@@ -375,9 +553,46 @@ public sealed class PPTXDocument
                         inner = new GroupTransform(Value(chOff, "x"), Value(chOff, "y"), Value(chExt, "cx"), Value(chExt, "cy"),
                                                    placed.X, placed.Y, placed.Width, placed.Height);
                     }
-                    Collect(element, shapes, relations, part, layout, master, inner, decorationsOnly);
+                    var inside = groups != null ? new List<int>(groups) : new List<int>();
+                    var groupID = ShapeID(element);
+                    if (groupID != 0) inside.Add(groupID);
+                    Collect(element, shapes, relations, part, layout, master, inner, decorationsOnly, inside);
                     break;
                 }
+                case "AlternateContent":
+                {
+                    // PowerPoint кладе в mc:AlternateContent усе, чого не знають старіші читачі: 3D-моделі, ролики й
+                    // звук з ефектами, morph, масштаб слайда. До кожного такого вибору є запасний варіант
+                    // (mc:Fallback) — зазвичай картинка-знімок, — без нього береться mc:Choice. Раніше такі слайди
+                    // виходили порожніми.
+                    var options = element.ChildNodes.OfType<XmlElement>().ToList();
+                    var before = shapes.Count;
+                    foreach (var option in options.Where(o => o.LocalName == "Fallback"))
+                        Collect(option, shapes, relations, part, layout, master, transform, decorationsOnly, groups);
+                    if (shapes.Count == before)
+                    {
+                        foreach (var option in options.Where(o => o.LocalName == "Choice"))
+                        {
+                            Collect(option, shapes, relations, part, layout, master, transform, decorationsOnly, groups);
+                            if (shapes.Count > before) break;
+                        }
+                    }
+                    break;
+                }
+                case "graphicFrame":
+                    // Таблиця (`a:tbl`), діаграма (`c:chart`), SmartArt (`dgm:relIds`) і вставлений об'єкт OLE:
+                    // розкладаємо на звичайні фігури — прямокутники, лінії, многокутники й текст, — далі їх малює
+                    // той самий код, що й решту слайда (див. PPTXGraphicFrames.cs).
+                    // Інше (вставлений об'єкт OLE) — запасна картинка всередині `graphicData`.
+                    var built = GraphicFrame(element, relations, part, transform, groups ?? new List<int>(), decorationsOnly);
+                    if (built.Count > 0) shapes.AddRange(built);
+                    else if (First(element, ".//*[local-name()='graphicData']") is XmlElement data)
+                        Collect(data, shapes, relations, part, layout, master, transform, decorationsOnly, groups);
+                    break;
+                case "oleObj":
+                    // Запасна картинка вставленого об'єкта (`p:oleObj/p:pic`) — усередині graphicFrame.
+                    Collect(element, shapes, relations, part, layout, master, transform, decorationsOnly, groups);
+                    break;
             }
         }
     }
@@ -500,7 +715,62 @@ public sealed class PPTXDocument
             Autofit = autofitMode,
             Shadow = shadow,
             TextShadow = TextShadowOf(element, layout, master),
+            IsVideo = element.SelectNodes(".//*[local-name()='videoFile' or local-name()='quickTimeFile']") is { Count: > 0 },
+            Media = MediaIn(element, relations, part),
         };
+    }
+
+    /// Звук чи ролик, вставлений у фігуру: `a:audioFile`/`a:videoFile` (посилання) і `p14:media` (дані в архіві).
+    private static Media? MediaIn(XmlElement element, Dictionary<string, string> relations, string part)
+    {
+        XmlElement? nvPr = null;
+        foreach (var child in element.ChildNodes.OfType<XmlElement>())
+        {
+            if (!child.LocalName.StartsWith("nv", StringComparison.Ordinal)) continue;
+            nvPr = child.ChildNodes.OfType<XmlElement>().FirstOrDefault(c => c.LocalName == "nvPr");
+            break;
+        }
+        if (nvPr == null) return null;
+        Media.MediaKind? kind = null;
+        string? linked = null;
+        foreach (var child in nvPr.ChildNodes.OfType<XmlElement>())
+        {
+            switch (child.LocalName)
+            {
+                case "videoFile" or "quickTimeFile":
+                    kind = Media.MediaKind.Video;
+                    linked = child.AttrLocal("link");
+                    break;
+                case "audioFile" or "wavAudioFile":
+                    kind = Media.MediaKind.Audio;
+                    linked = child.AttrLocal("link") ?? child.AttrLocal("embed");
+                    break;
+            }
+        }
+        if (kind is not { } found) return null;
+        string? mediaPart = null, link = null;
+        double trimStart = 0, fadeIn = 0, fadeOut = 0;
+        double? trimEnd = null;
+        if (nvPr.Descendants("media").FirstOrDefault() is { } extra)
+        {
+            if (extra.AttrLocal("embed") is { } embed && relations.TryGetValue(embed, out var target)) mediaPart = Resolve(target, part);
+            if (extra.Child("trim") is { } trim)
+            {
+                trimStart = (SwiftText.ParseDouble(trim.Attr("st")) ?? 0) / 1000;
+                trimEnd = SwiftText.ParseDouble(trim.Attr("end")) is { } end ? end / 1000 : null;
+            }
+            if (extra.Child("fade") is { } fade)
+            {
+                fadeIn = (SwiftText.ParseDouble(fade.Attr("in")) ?? 0) / 1000;
+                fadeOut = (SwiftText.ParseDouble(fade.Attr("out")) ?? 0) / 1000;
+            }
+        }
+        if (mediaPart == null && linked != null && relations.TryGetValue(linked, out var linkedTarget))
+        {
+            if (linkedTarget.Contains("://", StringComparison.Ordinal)) link = linkedTarget;
+            else mediaPart = Resolve(linkedTarget, part);
+        }
+        return new Media(found) { Part = mediaPart, Link = link, TrimStart = trimStart, TrimEnd = trimEnd, FadeIn = fadeIn, FadeOut = fadeOut };
     }
 
     // ── Тіні ────────────────────────────────────────────────────────────────
@@ -635,8 +905,19 @@ public sealed class PPTXDocument
             .ToList();
     }
 
-    private List<Paragraph> ParagraphsIn(XmlElement element, XmlElement? layout = null, XmlElement? master = null)
+    /// Властивості тексту, що йдуть «знизу»: стиль таблиці (`tcTxStyle`) і посилання на шрифт блока SmartArt
+    /// (`dsp:style/fontRef`). Власні властивості шматка сильніші, стилі презентації за умовчанням — слабші.
+    internal sealed class TextBase
     {
+        public SlideStyle.RGBA? Color;
+        public bool Bold;
+        public bool Italic;
+    }
+
+    private List<Paragraph> ParagraphsIn(XmlElement element, XmlElement? layout = null, XmlElement? master = null,
+                                         TextBase? textBase = null)
+    {
+        var baseText = textBase ?? new TextBase();
         var result = new List<Paragraph>();
         // Властивості рівнів списку, звідки абзац успадковує маркер і відступи:
         // свій `lstStyle`, той самий заповнювач у розмітці й зразку, стилі
@@ -740,10 +1021,13 @@ public sealed class PPTXDocument
                 string? Own(string name) => Attr(style, name) ?? InheritedText(name);
                 var size = SwiftText.ParseDouble(Own("sz") ?? "") ?? 1800;
                 var color = (style != null ? SolidColor(style, theme) : null)
+                            ?? baseText.Color
                             ?? defaults.Select(item => DirectColor(item, theme)).FirstOrDefault(value => value != null)
                             ?? new SlideStyle.RGBA(0, 0, 0, 1);
                 var fontName = FontName(style) ?? defaults.Select(FontName).FirstOrDefault(value => value != null);
-                runs.Add(new Run(text, size / 100, Own("b") == "1", Own("i") == "1", (Own("u") ?? "none") != "none",
+                var bold = (Attr(style, "b") ?? (baseText.Bold ? "1" : InheritedText("b"))) == "1";
+                var italic = (Attr(style, "i") ?? (baseText.Italic ? "1" : InheritedText("i"))) == "1";
+                runs.Add(new Run(text, size / 100, bold, italic, (Own("u") ?? "none") != "none",
                                  color, ResolvedFont(fontName)));
             }
             // Порожній абзац — це порожній рядок між блоками тексту, і він
@@ -1038,11 +1322,20 @@ public sealed class PPTXDocument
                 case "lumMod":
                 case "lumOff":
                 case "satMod":
+                case "satOff":
+                case "hueOff":
                 {
                     var (h, sat, l) = Hsl(r, g, b);
                     if (local == "lumMod") l = Math.Min(1, Math.Max(0, l * Value(node)));
                     if (local == "lumOff") l = Math.Min(1, Math.Max(0, l + Value(node)));
                     if (local == "satMod") sat = Math.Min(1, Math.Max(0, sat * Value(node)));
+                    if (local == "satOff") sat = Math.Min(1, Math.Max(0, sat + Value(node)));
+                    if (local == "hueOff")
+                    {
+                        // Зсув відтінку — у 60 000-х градуса; у SmartArt «різнобарвний» ряд кольорів зроблено саме ним.
+                        h += (SwiftText.ParseDouble(Attr(node, "val") ?? "") ?? 0) / 21_600_000;
+                        h -= Math.Floor(h);
+                    }
                     (r, g, b) = Rgb(h, sat, l);
                     break;
                 }
