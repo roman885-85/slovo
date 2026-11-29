@@ -147,8 +147,8 @@ extension PPTXDocument {
             return element.attr("lastClr").flatMap(color(hex:))
         case "prstClr":
             switch element.attr("val") ?? "" {
-            case "black": return CGColor(red: 0, green: 0, blue: 0, alpha: 1)
-            case "white": return CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+            case "black": return CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+            case "white": return CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
             default: return nil
             }
         default:
@@ -180,7 +180,7 @@ extension PPTXDocument {
     }
 
     static func rgbValue(_ hex: Int) -> CGColor {
-        CGColor(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255,
+        CGColor(srgbRed: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255,
                 blue: Double(hex & 0xFF) / 255, alpha: 1)
     }
 
@@ -190,12 +190,12 @@ extension PPTXDocument {
         var (h, s, l) = hsl(Double(parts[0]), Double(parts[1]), Double(parts[2]))
         l = min(1, max(0, l * mod + off))
         let (r, g, b) = rgb(h, s, l)
-        return CGColor(red: r, green: g, blue: b, alpha: color.alpha)
+        return CGColor(srgbRed: r, green: g, blue: b, alpha: color.alpha)
     }
 
     /// Колір кольору теми: `tx1`/`bg1`, `dk1`… без перетворень.
     func schemeColor(_ name: String) -> CGColor {
-        theme[name] ?? Self.defaultScheme(name) ?? CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        theme[name] ?? Self.defaultScheme(name) ?? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
     }
 
     // MARK: - Таблиця
@@ -748,7 +748,7 @@ extension PPTXDocument {
         let count = Double(items.count)
         let horizontal = b.size.width >= b.size.height
         let gap = 0.2
-        let colour = CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let colour = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
         for (index, text) in items.enumerated() {
             let box: CGRect
             if horizontal {

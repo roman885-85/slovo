@@ -817,7 +817,7 @@ public final class PPTXDocument {
         let angle = number("dir", 5_400_000) / 60_000 * Double.pi / 180
         // Висота полотна в EMU: слайд PowerPoint — 6 858 000 EMU (7,5 дюйма).
         let unit = 6_858_000.0
-        var color = CGColor(red: 0, green: 0, blue: 0, alpha: 0.5)
+        var color = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.5)
         if let base = self.color(of: outer, theme: theme) {
             var alpha = 1.0
             if let node = (try? outer.nodes(forXPath: ".//*[local-name()='alpha']"))?.first as? XMLElement,
@@ -969,7 +969,7 @@ public final class PPTXDocument {
                 let color = style.flatMap { Self.solidColor(in: $0, theme: theme) }
                     ?? base.color
                     ?? defaults.lazy.compactMap { Self.directColor(in: $0, theme: self.theme) }.first
-                    ?? CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+                    ?? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
                 let font = Self.fontName(in: style)
                     ?? defaults.lazy.compactMap { Self.fontName(in: $0) }.first
                 runs.append(Run(text: text,
@@ -1252,7 +1252,7 @@ public final class PPTXDocument {
                 break
             }
         }
-        return CGColor(red: r, green: g, blue: b, alpha: alpha)
+        return CGColor(srgbRed: r, green: g, blue: b, alpha: alpha)
     }
 
     static func hsl(_ r: Double, _ g: Double, _ b: Double) -> (Double, Double, Double) {
@@ -1309,7 +1309,7 @@ public final class PPTXDocument {
     static func color(hex: String) -> CGColor? {
         var value: UInt64 = 0
         guard Scanner(string: hex).scanHexInt64(&value), hex.count >= 6 else { return nil }
-        return CGColor(red: Double((value >> 16) & 0xFF) / 255,
+        return CGColor(srgbRed: Double((value >> 16) & 0xFF) / 255,
                        green: Double((value >> 8) & 0xFF) / 255,
                        blue: Double(value & 0xFF) / 255, alpha: 1)
     }
@@ -1318,10 +1318,10 @@ public final class PPTXDocument {
     /// фон світлий. Порожній слайд краще показати чорним по білому, ніж ніяк.
     static func defaultScheme(_ name: String) -> CGColor? {
         switch name {
-        case "bg1", "lt1", "background1": return CGColor(red: 1, green: 1, blue: 1, alpha: 1)
-        case "tx1", "dk1", "text1":       return CGColor(red: 0, green: 0, blue: 0, alpha: 1)
-        case "bg2", "lt2":                return CGColor(red: 0.93, green: 0.93, blue: 0.93, alpha: 1)
-        case "tx2", "dk2":                return CGColor(red: 0.16, green: 0.16, blue: 0.16, alpha: 1)
+        case "bg1", "lt1", "background1": return CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+        case "tx1", "dk1", "text1":       return CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        case "bg2", "lt2":                return CGColor(srgbRed: 0.93, green: 0.93, blue: 0.93, alpha: 1)
+        case "tx2", "dk2":                return CGColor(srgbRed: 0.16, green: 0.16, blue: 0.16, alpha: 1)
         default:                           return nil
         }
     }
@@ -1403,7 +1403,7 @@ public final class PPTXDocument {
                         .compactMap { Self.color(of: $0, theme: theme, phClr: solid) }
                     if let first = stops.first, let last = stops.last,
                        let a = first.components, let b = last.components, a.count >= 3, b.count >= 3 {
-                        return .solid(CGColor(red: (a[0] + b[0]) / 2, green: (a[1] + b[1]) / 2,
+                        return .solid(CGColor(srgbRed: (a[0] + b[0]) / 2, green: (a[1] + b[1]) / 2,
                                               blue: (a[2] + b[2]) / 2, alpha: 1))
                     }
                 default:

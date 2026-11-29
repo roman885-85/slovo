@@ -236,7 +236,7 @@ public enum PPTXTransitionRenderer {
             context.restoreGState()
         }
         func fillBlack() {
-            context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+            context.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
             context.fill(rect)
         }
 
@@ -470,7 +470,7 @@ public enum PPTXTransitionRenderer {
         let cb = b.converted(to: space, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0, 1]
         guard ca.count >= 3, cb.count >= 3 else { return b }
         let alphaA = ca.count > 3 ? ca[3] : 1, alphaB = cb.count > 3 ? cb[3] : 1
-        return CGColor(red: ca[0] + (cb[0] - ca[0]) * t, green: ca[1] + (cb[1] - ca[1]) * t,
+        return CGColor(srgbRed: ca[0] + (cb[0] - ca[0]) * t, green: ca[1] + (cb[1] - ca[1]) * t,
                        blue: ca[2] + (cb[2] - ca[2]) * t, alpha: alphaA + (alphaB - alphaA) * t)
     }
 

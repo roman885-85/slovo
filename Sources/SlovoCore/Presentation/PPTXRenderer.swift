@@ -88,7 +88,7 @@ public enum PPTXRenderer {
 
         // Білий за умовчанням: у PowerPoint порожній слайд білий, і чорний
         // прямокутник замість нього читався б як поломка.
-        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
         context.fill(CGRect(origin: .zero, size: size))
         for background in backgrounds {
             context.saveGState()
@@ -257,7 +257,7 @@ public enum PPTXRenderer {
     /// Ролик без афіші: темна плашка й знак «грати» посередині.
     private static func drawVideoPlate(in rect: CGRect, context: CGContext) {
         context.saveGState()
-        context.setFillColor(CGColor(red: 0.106, green: 0.106, blue: 0.106, alpha: 1))
+        context.setFillColor(CGColor(srgbRed: 0.106, green: 0.106, blue: 0.106, alpha: 1))
         context.fill(rect)
         let size = min(rect.width, rect.height) * 0.28
         let cx = rect.midX, cy = rect.midY
@@ -265,7 +265,7 @@ public enum PPTXRenderer {
         context.addLine(to: CGPoint(x: cx - size * 0.35, y: cy + size * 0.5))
         context.addLine(to: CGPoint(x: cx + size * 0.55, y: cy))
         context.closePath()
-        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
         context.fillPath()
         context.restoreGState()
     }

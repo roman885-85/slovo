@@ -416,7 +416,7 @@ extension PPTXDocument {
         var painter = ChartPainter(document: self, builder: b, groups: groups, axes: readAxes(plot))
         let baseProps = chartText(root.child("txPr"))
         painter.baseSize = baseProps.size ?? 18
-        painter.baseColor = baseProps.color ?? CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        painter.baseColor = baseProps.color ?? CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
         painter.font = baseProps.font ?? resolved(font: "+mn-lt")
 
         // Область діаграми.
@@ -467,16 +467,16 @@ private struct ChartPainter {
     let groups: [ChartGroup]
     let axes: [Int: ChartAxis]
     var baseSize = 18.0
-    var baseColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+    var baseColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
     var font: String?
     var title: String?
     var titleSize = 18.0
     var titleBold = false
-    var titleColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+    var titleColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
     var hasLegend = false
     var legendPosition = "r"
     var legendSize = 18.0
-    var legendColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+    var legendColor = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
     var manualPlot: CGRect?
     var manualIsInner = true
     var plotFill: CGColor?
@@ -492,7 +492,7 @@ private struct ChartPainter {
     }
 
     func width(of text: String, size points: Double) -> Double { Double(text.count) * points * pt * 0.55 }
-    func gray(_ value: Double) -> CGColor { CGColor(red: value, green: value, blue: value, alpha: 1) }
+    func gray(_ value: Double) -> CGColor { CGColor(srgbRed: value, green: value, blue: value, alpha: 1) }
 
     mutating func text(_ string: String, _ rect: CGRect, size points: Double, color: CGColor, bold: Bool = false,
                        alignment: String = "center", anchor: String = "center", rotation: Double = 0) {
@@ -861,7 +861,7 @@ private struct ChartPainter {
         }
 
         // Сітка й осі значень.
-        let gridColor = mainAxis?.gridColor ?? CGColor(red: 0.851, green: 0.851, blue: 0.851, alpha: 1)
+        let gridColor = mainAxis?.gridColor ?? CGColor(srgbRed: 0.851, green: 0.851, blue: 0.851, alpha: 1)
         if mainAxis?.gridlines ?? false {
             for tick in mainScale.ticks {
                 let position = valuePosition(mainScale, tick, reversed: reversedValues)
@@ -1084,7 +1084,7 @@ private struct ChartPainter {
     func contrast(on color: CGColor) -> CGColor {
         let parts = color.components ?? [0, 0, 0]
         let luma = parts.count >= 3 ? 0.299 * Double(parts[0]) + 0.587 * Double(parts[1]) + 0.114 * Double(parts[2]) : 0
-        return luma < 0.55 ? CGColor(red: 1, green: 1, blue: 1, alpha: 1) : CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1)
+        return luma < 0.55 ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1) : CGColor(srgbRed: 0.1, green: 0.1, blue: 0.1, alpha: 1)
     }
 
     // MARK: Лінії й області
@@ -1236,7 +1236,7 @@ private struct ChartPainter {
             } else {
                 shape = [center] + outer
             }
-            let edge = series.line ?? CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+            let edge = series.line ?? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
             builder.polygon(shape, closed: true, fill: color, stroke: series.noLine ? nil : edge,
                             strokeWidth: series.lineWidth ?? 12700)
             if let labels, labels.any {

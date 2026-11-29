@@ -72,21 +72,14 @@ public enum PPTXGraphicsCheck {
         context.draw(image, in: CGRect(x: -Double(x), y: -Double(image.height - 1 - y),
                                        width: Double(image.width), height: Double(image.height)))
         let bytes = data.assumingMemoryBound(to: UInt8.self)
-        return CGColor(red: Double(bytes[0]) / 255, green: Double(bytes[1]) / 255, blue: Double(bytes[2]) / 255, alpha: 1)
+        return CGColor(srgbRed: Double(bytes[0]) / 255, green: Double(bytes[1]) / 255, blue: Double(bytes[2]) / 255, alpha: 1)
     }
 
-    /// Яким цей колір виходить у кадрі. На Mac кадр — у просторі пристрою, і колір файла (`CGColor(red:…)`) у ньому
-    /// перераховується; пікселі порівнюємо з тим самим перерахунком, а не з числом із файла.
-    private static func rendered(_ hex: Int) -> CGColor? {
-        guard let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
-                                      space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let data = context.data else { return nil }
-        context.setFillColor(CGColor(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255,
-                                     blue: Double(hex & 0xFF) / 255, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
-        let bytes = data.assumingMemoryBound(to: UInt8.self)
-        return CGColor(red: Double(bytes[0]) / 255, green: Double(bytes[1]) / 255, blue: Double(bytes[2]) / 255, alpha: 1)
+    /// Число з файла, яким воно має лягти в кадр, — без перерахунку: так малюють PowerPoint, Windows і Android.
+    /// (До 1.4.7 Mac створював кольори в Generic RGB, і 4472C4 у кадрі виходило 5488CF — світліше.)
+    private static func exact(_ hex: Int) -> CGColor {
+        CGColor(srgbRed: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255,
+                blue: Double(hex & 0xFF) / 255, alpha: 1)
     }
 
     private static func same(_ a: CGColor?, _ b: CGColor?, tolerance: Double = 6.0 / 255) -> Bool {
@@ -261,13 +254,20 @@ public enum PPTXGraphicsCheck {
                 let radius = union.height / 2 * 0.35
                 piePixel = pixel(pie, at: CGPoint(x: center.x + radius * cos(angle) * canvas.height / canvas.width,
                                                   y: center.y + radius * sin(angle)))
-                pieOK = same(piePixel, rendered(0x4472C4))
+                pieOK = same(piePixel, exact(0x4472C4), tolerance: 2.0 / 255)
             }
             let art = PPTXRenderer.image(of: slides[5], in: document, size: size)
             let artPixel = pixel(art, at: CGPoint(x: (609_600 + 300_000) / canvas.width, y: (1_500_000 + 900_000) / canvas.height))
-            add("Кадр: шапка таблиці, сектор і блок SmartArt мають свої кольори",
-                same(headPixel, rendered(0x4472C4)) && pieOK && same(artPixel, rendered(0x4472C4)),
-                "шапка \(hex(headPixel)), сектор \(hex(piePixel)), блок \(hex(artPixel)) (чекали 4472C4 → у кадрі \(hex(rendered(0x4472C4))))")
+            // Смуга таблиці — колір, перерахований зі стилю (tint 40 % акценту), а не просто число з файла.
+            var bandPixel: CGColor?
+            if let band = shape(slides[0], text: "Недільне зібрання") {
+                bandPixel = pixel(table, at: CGPoint(x: band.frame.minX + 6 / size.width, y: band.frame.minY + 3 / size.height))
+            }
+            add("Кадр: шапка таблиці, смуга, сектор і блок SmartArt — тими самими числами, що в PowerPoint",
+                same(headPixel, exact(0x4472C4), tolerance: 2.0 / 255) && pieOK
+                    && same(artPixel, exact(0x4472C4), tolerance: 2.0 / 255)
+                    && same(bandPixel, exact(0xCFD5EA), tolerance: 2.0 / 255),
+                "шапка \(hex(headPixel)), смуга \(hex(bandPixel)), сектор \(hex(piePixel)), блок \(hex(artPixel)) (чекали 4472C4, CFD5EA)")
         }
         return results
     }
