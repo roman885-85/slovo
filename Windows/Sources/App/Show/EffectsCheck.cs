@@ -91,15 +91,25 @@ public static class EffectsCheck
             Add("Слайд 1 у залі до першого клацання", state.StillShown && state.IsLive && Near(fadeBefore, 0x20, 0x30, 0x50) && Near(flyBefore, 0x20, 0x30, 0x50),
                 $"у залі кадр: {(state.StillShown ? "так" : "ні")}; піксель, де ще нема жовтого прямокутника: {Rgb(fadeBefore)} (чекали 32,48,80)");
 
-            // 2. Клацання з'їдає крок анімації (слайд не міняється), кадри йдуть у зал.
+            // 2. Клацання з'їдає крок анімації (слайд не міняється), кадри йдуть у зал. Проміжні кадри не пересобирають
+            //    виводи (текст залу, веб, NDI, пульт — `LiveChanged`, веб-сторінки — `StillFrameSettled`): це робить
+            //    лише кінцевий (на Mac — `onScreenChanged`).
             var startRevision = state.StillFrameRevision;
+            var rebuilds = 0;
+            void Rebuilt() => rebuilds++;
+            state.LiveChanged += Rebuilt;
+            state.StillFrameSettled += Rebuilt;
             presentation.Step(1);
             Wait(1.6);
+            state.LiveChanged -= Rebuilt;
+            state.StillFrameSettled -= Rebuilt;
             var frames = state.StillFrameRevision - startRevision;
             var fadeAfter = Hall(0.5, 0.437);
             Add("Клацання спершу з'їдає крок анімації: слайд лишається першим", presentation.Model.Index == 0 && player.CompletedSteps == 1,
                 $"слайд {(presentation.Model.Index ?? -1) + 1}, виконано кроків {player.CompletedSteps}");
-            Add("Крок анімації йде кадрами в зал", frames >= 5, $"за крок у зал прийшло {frames} кадрів (чекали не менше п'яти)");
+            Add("Крок анімації йде кадрами в зал", frames >= 5, $"за крок (0,5 с) у зал прийшло {frames} кадрів (чекали не менше п'яти)");
+            Add("Проміжні кадри не пересобирають виводи", rebuilds <= 2 && frames >= 5,
+                $"пересборок виводів за крок: {rebuilds} на {frames} кадрів (чекали не більше двох)");
             Add("Після кроку в залі з'явився об'єкт", Near(fadeAfter, 0xFF, 0xC0, 0x00), $"піксель на місці жовтого прямокутника: {Rgb(fadeAfter)} (чекали 255,192,0)");
 
             // 3. Другий крок — виліт зліва; клік під час анімації доводить її до кінця одразу.
@@ -246,18 +256,19 @@ public static class EffectsCheck
             presentation.Model.Close();
             presentation.Open(new[] { plainFile });
             Wait(0.8);
-            var plainSlide = ShowWorkspace.Presentation.Model.PresentationSlide(0) is { } plainRef ? plainRef.Document.Slides[plainRef.Slide] : null;
+            var plainRef = ShowWorkspace.Presentation.Model.PresentationSlide(0);
+            var plainSlide = plainRef is { } found ? found.Document.Slides[found.Slide] : null;
             presentation.SelectPage(0);
             presentation.ShowCurrentPage();
             Wait(0.5);
             var tooEarly = presentation.Model.Index;
             Wait(4.0, () => presentation.Model.Index == 1);
             Add("Автоперехід: слайд лише з advTm=1 с гортається сам", plainSlide != null && plainSlide.Transition.IsInstant && plainSlide.Timeline.Steps.Count == 0
-                && PresentationPlayer.WantsPlayback(plainSlide) && tooEarly == 0 && presentation.Model.Index == 1,
+                && PresentationPlayer.WantsPlayback(plainSlide, plainRef!.Value.Document) && tooEarly == 0 && presentation.Model.Index == 1,
                 $"слайд без переходу й кроків: {(plainSlide != null && plainSlide.Transition.IsInstant ? "так" : "ні")}, через 0,5 с ще слайд {(tooEarly ?? -1) + 1}, далі слайд {(presentation.Model.Index ?? -1) + 1} (чекали 2)");
-            // Автоперехід вимкнено — такий слайд лишається, а програвач йому не потрібен.
+            // «Вручну» — такий слайд лишається, а програвач йому не потрібен.
             Defaults.Set(PresentationPlayer.AutoAdvanceKey, false);
-            Add("Без «Автопереходу» слайд лише з advTm програвача не просить", plainSlide != null && !PresentationPlayer.WantsPlayback(plainSlide), "WantsPlayback = false");
+            Add("«Вручну»: слайд лише з advTm програвача не просить", plainSlide != null && !PresentationPlayer.WantsPlayback(plainSlide, plainRef!.Value.Document), "WantsPlayback = false");
             presentation.HideCurrentPage();
             presentation.Model.Close();
             Wait(0.3);
@@ -269,6 +280,89 @@ public static class EffectsCheck
             presentation.Step(1);
             Wait(1.2);
             presentation.HideCurrentPage();
+
+            // 10. Правила показу з файла (`правила.pptx`: чотири слайди по 0,4 с, другий схований, у властивостях
+            //     показу — «по колу»): слайди йдуть самі, схований минається, після останнього — перший; «Вручну» це
+            //     вимикає; при вимкнених ефектах час слайдів усе одно діє. Як `showRules` на Mac.
+            var rulesFile = EffectsFixture.BuildRules(folder);
+            presentation.Model.Close();
+            presentation.Open(new[] { rulesFile });
+            Wait(0.5);
+            // Які слайди побували в залі (номери з одиниці), поки не набереться `enough` чи не мине `seconds`.
+            List<int> Visited(double seconds, int enough)
+            {
+                var seen = new List<int>();
+                void Look()
+                {
+                    if (state.StillShown && presentation.CurrentSlideNumber is { } number && (seen.Count == 0 || seen[^1] != number + 1)) seen.Add(number + 1);
+                }
+                // Перший погляд — одразу після «Показати», далі — на кожну зміну залу (`LiveChanged`), а не лише між
+                // проходами циклу: на завантаженій машині головний потік буває зайнятий довше за 0,4 с, і слайд
+                // устигає і прийти в зал, і піти далі, поки цикл не гляне.
+                Look();
+                void OnLive() => Look();
+                state.LiveChanged += OnLive;
+                try
+                {
+                    var end = DateTime.Now.AddSeconds(seconds);
+                    while (DateTime.Now < end && seen.Count < enough)
+                    {
+                        Snapshot.Pump(2);
+                        Thread.Sleep(10);
+                        Look();
+                    }
+                }
+                finally
+                {
+                    state.LiveChanged -= OnLive;
+                }
+                return seen;
+            }
+            Defaults.Set(PresentationPlayer.EffectsKey, true);
+            Defaults.Set(PresentationPlayer.AutoAdvanceKey, true);
+            presentation.SelectPage(0);
+            presentation.ShowCurrentPage();
+            var pending = presentation.AutoAdvancePending;
+            var caption = presentation.CaptionText;
+            // На Mac — 1,6 с; машина буває завантажена, тож чекаємо до трьох секунд, поки не набереться чотири слайди.
+            var order = Visited(3.0, 4);
+            var expected = new[] { 1, 3, 4, 1 };
+            Add("Слайди йдуть самі за часом із файла, схований минається, по колу", pending && order.Take(4).SequenceEqual(expected),
+                $"у залі побували [{string.Join(", ", order)}] (чекали початок [{string.Join(", ", expected)}]); таймер стояв: {(pending ? "так" : "ні")}");
+            var countdownWord = Captions.T("дальше само через %s с", "").Trim().Split(' ').FirstOrDefault() ?? "—";
+            Add("Підпис каже, що слайд зміниться сам", caption.Contains(countdownWord), $"«{caption}»");
+            presentation.HideCurrentPage();
+            Wait(0.2);
+
+            // «Вручну»: час слайдів не діє.
+            Defaults.Set(PresentationPlayer.AutoAdvanceKey, false);
+            presentation.SelectPage(0);
+            presentation.ShowCurrentPage();
+            var manualOrder = Visited(1.0, 99);
+            var manualPending = presentation.AutoAdvancePending;
+            Add("«Вручну» — слайд стоїть, поки не клацнуть", manualOrder.SequenceEqual(new[] { 1 }) && !manualPending,
+                $"у залі побували [{string.Join(", ", manualOrder)}] (чекали [1]); таймер: {(manualPending ? "стоїть" : "немає")}");
+            // Клацання «далі» вручну теж минає схований слайд.
+            presentation.Step(1);
+            var afterClick = (presentation.CurrentSlideNumber ?? -1) + 1;
+            Add("«Далі» минає схований слайд", afterClick == 3, $"після клацання на слайді {afterClick} (чекали 3)");
+            presentation.HideCurrentPage();
+            Wait(0.2);
+
+            // Ефекти вимкнено, правила файла — ні: слайди все одно йдуть за часом.
+            Defaults.Set(PresentationPlayer.EffectsKey, false);
+            Defaults.Set(PresentationPlayer.AutoAdvanceKey, true);
+            presentation.SelectPage(0);
+            presentation.ShowCurrentPage();
+            var plainOrder = Visited(2.0, 2);
+            Add("Без ефектів час слайдів із файла теж діє", plainOrder.Take(2).SequenceEqual(new[] { 1, 3 }),
+                $"у залі побували [{string.Join(", ", plainOrder)}] (чекали початок [1, 3])");
+            presentation.HideCurrentPage();
+            Defaults.Set(PresentationPlayer.EffectsKey, true);
+            Defaults.Set(PresentationPlayer.AutoAdvanceKey, false);
+            presentation.Model.Close();
+            Wait(0.2);
+
             // Справжній файл (SLOVO_EFFECTS_PPTX): пройти показ з автопереходом і дивитися, що відбувається — слайди, час,
             // кадри, звук. Це не пункти ок/помилка, а протокол: що саме побачить зал.
             if (Environment.GetEnvironmentVariable("SLOVO_EFFECTS_PPTX") is { Length: > 0 } real)

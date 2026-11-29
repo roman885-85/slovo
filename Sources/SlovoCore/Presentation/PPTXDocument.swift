@@ -33,6 +33,19 @@ public final class PPTXDocument {
         public var transition: PPTXTransition = .cut
         /// Анімація об'єктів у слайді (`<p:timing>`).
         public var timeline: PPTXTimeline = .empty
+        /// Схований слайд (`<p:sld show="0">`): PowerPoint у показі його минає, а відкрити можна лише вибравши.
+        public var hidden = false
+    }
+
+    /// Як показувати слайди — «Показ слайдів → Настроїти показ» у PowerPoint (`ppt/presProps.xml`, `p:showPr`).
+    public struct ShowSettings {
+        /// «Безперервний цикл до натискання Esc» (`loop="1"`) чи показ у кіоску: після останнього — знову перший.
+        public var loop = false
+        /// «Час показу слайдів»: `useTimings="0"` — «вручну», час слайдів не діє.
+        public var useTimings = true
+        /// Показ у кіоску (`p:kiosk`): слайди йдуть самі по колу.
+        public var kiosk = false
+        public init() {}
     }
 
     /// Вставлений звук чи ролик: де лежать байти й як грати.
@@ -209,6 +222,8 @@ public final class PPTXDocument {
     public private(set) var slides: [Slide] = []
     /// Імена частин зі слайдами — потрібні для повідомлень і перевірки.
     public private(set) var slideParts: [String] = []
+    /// Правила показу з файла: цикл і чи діє час слайдів.
+    public private(set) var show = ShowSettings()
 
     public var count: Int { slides.count }
 
@@ -265,6 +280,48 @@ public final class PPTXDocument {
         themeEffects = Self.readThemeEffects(archive, theme: theme)
         (themePart, themeBackgroundStyles, themeRelations) = Self.readThemeBackgrounds(archive)
         slides = parts.map { read(slide: $0) }
+        show = Self.readShowSettings(archive, presentationRelations: relations)
+    }
+
+    /// Наступний слайд показу після `index`: схований (`show="0"`) минаємо, як PowerPoint; після останнього — перший,
+    /// якщо `loop`. `nil` — далі нічого.
+    public func nextShown(after index: Int, loop: Bool) -> Int? {
+        var candidate = index + 1
+        for _ in 0..<slides.count {
+            if candidate >= slides.count {
+                guard loop else { return nil }
+                candidate = 0
+            }
+            if !slides[candidate].hidden { return candidate == index && !loop ? nil : candidate }
+            candidate += 1
+        }
+        return nil
+    }
+
+    /// Попередній показаний слайд перед `index` (схований минаємо); `nil` — це перший.
+    public func previousShown(before index: Int) -> Int? {
+        var candidate = index - 1
+        while candidate >= 0 {
+            if !slides[candidate].hidden { return candidate }
+            candidate -= 1
+        }
+        return nil
+    }
+
+    /// `p:showPr` з `ppt/presProps.xml` (шлях — зі зв'язків презентації; немає — за умовчанням PowerPoint).
+    static func readShowSettings(_ archive: ZipArchive.Reader, presentationRelations: [String: String]) -> ShowSettings {
+        var result = ShowSettings()
+        let named = archive.names.first { $0.lowercased() == "ppt/presprops.xml" }
+        guard let part = named, let xml = try? archive.text(part),
+              let document = try? XMLDocument(xmlString: xml, options: xmlOptions),
+              let settings = (try? document.nodes(forXPath: "//*[local-name()='showPr']"))?.first as? XMLElement
+        else { return result }
+        result.loop = settings.attribute(forName: "loop")?.stringValue == "1"
+        result.useTimings = settings.attribute(forName: "useTimings")?.stringValue != "0"
+        result.kiosk = ((try? settings.nodes(forXPath: "./*[local-name()='kiosk']")) ?? []).isEmpty == false
+        // У кіоску PowerPoint сам іде по колу і за часом слайдів, хоч би що стояло в галочках.
+        if result.kiosk { result.loop = true; result.useTimings = true }
+        return result
     }
 
     /// Кольори теми: `schemeClr` посилається на них за іменем.
@@ -374,6 +431,7 @@ public final class PPTXDocument {
         var slide = Slide(background: background, shapes: shapes)
         slide.transition = PPTXTransition.read(from: root)
         slide.timeline = PPTXTimeline.read(from: root)
+        slide.hidden = root.attribute(forName: "show")?.stringValue == "0"
         return slide
     }
 

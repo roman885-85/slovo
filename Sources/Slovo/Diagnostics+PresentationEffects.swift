@@ -112,8 +112,82 @@ extension Diagnostics {
                             status: morph != nil ? .ok : .failed,
                             detail: morph != nil ? "кадр \(morph!.width)×\(morph!.height)" : "кадр не вийшов"))
 
-        // 6. У залі: «Показати» слайд із переходом — кадри йдуть, а не одна картинка.
+        // 6. Швидкі кадри: план кроку й morph складають готові шари (на відеокарті) — і виходить той самий кадр.
+        checks.append(contentsOf: compositorChecks(document: document))
+
+        // 7. У залі: «Показати» слайд із переходом — кадри йдуть, а не одна картинка.
         checks.append(contentsOf: hallFrames(state: state, file: file))
+
+        // 8. Правила показу з файла: час слайдів, схований слайд, по колу; «Вручну» їх вимикає.
+        let rulesFile = folder.appendingPathComponent("правила.pptx")
+        do { try makeZip(rulesFixture()).write(to: rulesFile) } catch {
+            checks.append(Check(area: area, name: "Пробна презентація з правилами показу зібралася", status: .failed,
+                                detail: "\(error)"))
+            return checks
+        }
+        checks.append(contentsOf: showRules(state: state, file: rulesFile))
+        return checks
+    }
+
+    /// План кроку (готові шари, картинки фігур) і план morph проти малювання всього слайда щокадру.
+    @MainActor
+    private static func compositorChecks(document: PPTXDocument) -> [Check] {
+        var checks: [Check] = []
+        let one = document.slides[0], two = document.slides[1], three = document.slides[2]
+        let size = CGSize(width: 1280, height: 720)
+        guard let plan = PPTXStepPlan(slide: one, document: document, size: size, step: 0),
+              let fly = PPTXStepPlan(slide: one, document: document, size: size, step: 1) else {
+            return [Check(area: area, name: "План кроку анімації складається", status: .failed, detail: "плану немає")]
+        }
+        // Кінець кроку — той самий кадр, що й точне малювання; посередині — та сама поява й виліт.
+        let endExact = PPTXRenderer.image(of: one, in: document, size: size, state: one.timeline.state(of: one, completed: 1))
+        let endPlan = plan.frame(state: one.timeline.state(of: one, completed: 0, active: (0, 10)))
+        let midState = one.timeline.state(of: one, completed: 1, active: (1, 0.25))
+        let midExact = PPTXRenderer.image(of: one, in: document, size: size, state: midState)
+        let midPlan = fly.frame(state: midState)
+        let endDiff = endPlan.flatMap { a in endExact.map { pixelDifference(a, $0) } } ?? 1
+        let midDiff = midPlan.flatMap { a in midExact.map { pixelDifference(a, $0) } } ?? 1
+        checks.append(Check(
+            area: area, name: "Кадр кроку з готових шарів — той самий, що й намальований увесь",
+            status: endDiff < 0.002 && midDiff < 0.01 ? .ok : .failed,
+            detail: String(format: "кінець кроку: різниця %.4f, середина вильоту: %.4f; картинок фігур %d, шарів %d",
+                           endDiff, midDiff, fly.sprites, fly.stillLayers)))
+
+        // Відеокарта й процесор складають однаково (запасний шлях без відеокарти — той самий кадр).
+        PPTXFrameAssembler.useGPU = false
+        let cpu = fly.frame(state: midState)
+        PPTXFrameAssembler.useGPU = true
+        let gpuDiff = midPlan.flatMap { a in cpu.map { pixelDifference(a, $0) } } ?? 1
+        checks.append(Check(
+            area: area, name: "Відеокарта й процесор складають кадр однаково",
+            status: gpuDiff < 0.004 ? .ok : .failed,
+            detail: String(format: "різниця %.4f", gpuDiff)))
+
+        // Morph із готових картинок проти старого (кожна фігура щокадру).
+        let morphPlan = PPTXMorphPlan(from: two, to: three, in: document, size: size)
+        let planMid = morphPlan.frame(progress: 0.5)
+        let oldMid = PPTXTransitionRenderer.morphFrame(from: two, to: three, in: document, progress: 0.5, size: size)
+        let morphDiff = planMid.flatMap { a in oldMid.map { pixelDifference(a, $0) } } ?? 1
+        checks.append(Check(
+            area: area, name: "Morph із готових картинок — той самий кадр",
+            status: morphDiff < 0.02 ? .ok : .failed,
+            detail: String(format: "різниця посередині %.4f; картинок %d, щокадру %d",
+                           morphDiff, morphPlan.spritePieces, morphPlan.livePairs)))
+
+        // Швидкість: кадр із плану проти всього слайда щокадру (тут — маленький пробний слайд, тож запас невеликий;
+        // на справжніх слайдах із фото й тінями — у рази).
+        func millis(_ work: () -> Void) -> Double {
+            work()
+            let started = Date()
+            for _ in 0..<10 { work() }
+            return Date().timeIntervalSince(started) * 100
+        }
+        let whole = millis { _ = PPTXRenderer.image(of: one, in: document, size: size, state: midState) }
+        let planned = millis { _ = fly.frame(state: midState) }
+        checks.append(Check(
+            area: area, name: "Кадр кроку з плану не довший за 33 мс (30 кадрів на секунду)",
+            status: planned < 33 ? .ok : .failed,
+            detail: String(format: "план %.1f мс, увесь слайд %.1f мс", planned, whole)))
         return checks
     }
 
@@ -148,18 +222,27 @@ extension Diagnostics {
                             status: firstStill != nil ? .ok : .failed,
                             detail: firstStill != nil ? "у залі кадр" : "зал порожній"))
 
-        // Клацання: крок анімації дає послідовність кадрів.
+        // Клацання: крок анімації дає послідовність кадрів. Проміжні кадри не пересобирають виводи (текст залу,
+        // веб, NDI) — це робить лише кінцевий.
         var frames: [CGImage] = []
         var last: CGImage? = state.media.still
+        let screenHandler = state.media.onScreenChanged
+        var rebuilds = 0
+        state.media.onScreenChanged = { rebuilds += 1; screenHandler?() }
         _ = workspace.step(by: 1)
         let finish = Date().addingTimeInterval(1.5)
         while Date() < finish {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
             if let still = state.media.still, still !== last { frames.append(still); last = still }
         }
+        state.media.onScreenChanged = screenHandler
         checks.append(Check(area: area, name: "Крок анімації йде кадрами в зал",
-                            status: frames.count >= 5 ? .ok : .failed,
-                            detail: "за крок у зал прийшло \(frames.count) кадрів (чекали не менше п'яти)"))
+                            status: frames.count >= 8 ? .ok : .failed,
+                            detail: "за крок (0,5 с) у зал прийшло \(frames.count) кадрів (чекали не менше восьми; "
+                                + "до 29.11 — 3…10, коли щокадру малювався весь слайд)"))
+        checks.append(Check(area: area, name: "Проміжні кадри не пересобирають виводи",
+                            status: rebuilds <= 2 && frames.count >= 8 ? .ok : .failed,
+                            detail: "пересборок виводів за крок: \(rebuilds) на \(frames.count) кадрів (чекали не більше двох)"))
         if let first = firstStill, let final = state.media.still {
             checks.append(Check(area: area, name: "Після кроку кадр змінився",
                                 status: pixelDifference(first, final) > 0.003 ? .ok : .failed,
@@ -178,8 +261,9 @@ extension Diagnostics {
             if let still = state.media.still, still !== last { transitionFrames.append(still); last = still }
         }
         checks.append(Check(area: area, name: "Перехід на слайд 2 іде кадрами в зал",
-                            status: transitionFrames.count >= 8 ? .ok : .failed,
-                            detail: "кадрів переходу \(transitionFrames.count) (чекали не менше восьми, перехід 0,6 с)"))
+                            status: transitionFrames.count >= 12 ? .ok : .failed,
+                            detail: "кадрів переходу \(transitionFrames.count) за 0,6 с (чекали не менше дванадцяти — "
+                                + "20 кадрів/с; до 29.11 — 7…13)"))
         // Слайд 4: звук запускається сам, і зупиняється, коли зал забирають.
         workspace.selectPage(3)
         workspace.showCurrentPage()
@@ -217,6 +301,158 @@ extension Diagnostics {
                                 + "діапазон зеленого \(samples.min() ?? 0)…\(samples.max() ?? 0)"))
         workspace.hideCurrentPage()
         return checks
+    }
+
+    /// Правила показу з файла в залі: слайд міняється сам за своїм часом, схований минається, після останнього —
+    /// перший (по колу); «Вручну» це вимикає; при вимкнених ефектах час слайдів усе одно діє.
+    @MainActor
+    private static func showRules(state: AppState, file: URL) -> [Check] {
+        var checks: [Check] = []
+        guard let document = try? PPTXDocument(fileAt: file) else {
+            return [Check(area: area, name: "Презентація з правилами показу відкривається", status: .failed, detail: "ні")]
+        }
+        let parsed = document.show.loop && document.show.useTimings && document.slides[1].hidden
+            && !document.slides[0].hidden && document.slides.allSatisfy { $0.transition.advanceAfter == 0.4 }
+        checks.append(Check(area: area, name: "Правила показу розібрано (по колу, час слайдів, схований слайд)",
+                            status: parsed ? .ok : .failed,
+                            detail: "по колу: \(document.show.loop), час: \(document.show.useTimings), "
+                                + "схований другий: \(document.slides[1].hidden), "
+                                + "час слайдів: \(document.slides.map { $0.transition.advanceAfter ?? -1 })"))
+
+        let workspace = NativeShowWorkspace.presentation
+        let defaults = UserDefaults.standard
+        let savedEffects = defaults.object(forKey: PresentationPlayer.effectsKey)
+        let savedAuto = defaults.object(forKey: PresentationPlayer.autoAdvanceKey)
+        let mode = state.mode, live = state.isLive
+        defer {
+            if let savedEffects { defaults.set(savedEffects, forKey: PresentationPlayer.effectsKey) }
+            else { defaults.removeObject(forKey: PresentationPlayer.effectsKey) }
+            if let savedAuto { defaults.set(savedAuto, forKey: PresentationPlayer.autoAdvanceKey) }
+            else { defaults.removeObject(forKey: PresentationPlayer.autoAdvanceKey) }
+            state.media.showStill(nil)
+            workspace.model.close()
+            state.mode = mode
+            state.isLive = live
+        }
+        state.mode = .presentation
+        workspace.model.close()
+        workspace.model.open([file])
+
+        /// Які слайди побували в залі за `seconds` секунд (номери з одиниці).
+        func visited(seconds: Double) -> [Int] {
+            var seen: [Int] = []
+            let until = Date().addingTimeInterval(seconds)
+            while Date() < until {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+                if let number = workspace.currentSlideNumber, seen.last != number + 1 { seen.append(number + 1) }
+            }
+            return seen
+        }
+
+        // Правила файла діють самі: 1 → 3 (2 схований) → 4 → 1 (по колу).
+        defaults.set(true, forKey: PresentationPlayer.effectsKey)
+        defaults.set(true, forKey: PresentationPlayer.autoAdvanceKey)
+        workspace.selectPage(0)
+        workspace.showCurrentPage()
+        let pending = workspace.autoAdvancePending
+        let caption = workspace.captionText
+        let order = visited(seconds: 1.6)
+        let expected = [1, 3, 4, 1]
+        checks.append(Check(area: area, name: "Слайди йдуть самі за часом із файла, схований минається, по колу",
+                            status: pending && Array(order.prefix(4)) == expected ? .ok : .failed,
+                            detail: "у залі побували \(order) (чекали початок \(expected)); таймер стояв: \(pending ? "так" : "ні")"))
+        checks.append(Check(area: area, name: "Підпис каже, що слайд зміниться сам",
+                            status: caption.contains(OurWords.t("дальше само через %s с", "")
+                                .trimmingCharacters(in: .whitespaces).components(separatedBy: " ").first ?? "—") ? .ok : .failed,
+                            detail: "«\(caption)»"))
+        workspace.hideCurrentPage()
+
+        // «Вручну»: час слайдів не діє.
+        defaults.set(false, forKey: PresentationPlayer.autoAdvanceKey)
+        workspace.selectPage(0)
+        workspace.showCurrentPage()
+        let manualOrder = visited(seconds: 1.0)
+        let manualPending = workspace.autoAdvancePending
+        checks.append(Check(area: area, name: "«Вручну» — слайд стоїть, поки не клацнуть",
+                            status: manualOrder == [1] && !manualPending ? .ok : .failed,
+                            detail: "у залі побували \(manualOrder) (чекали [1]); таймер: \(manualPending ? "стоїть" : "немає")"))
+        // Клацання «далі» вручну теж минає схований слайд.
+        _ = workspace.step(by: 1)
+        let afterClick = (workspace.currentSlideNumber ?? -1) + 1
+        checks.append(Check(area: area, name: "«Далі» минає схований слайд",
+                            status: afterClick == 3 ? .ok : .failed,
+                            detail: "після клацання на слайді \(afterClick) (чекали 3)"))
+        workspace.hideCurrentPage()
+
+        // Ефекти вимкнено, правила файла — ні: слайди все одно йдуть за часом.
+        defaults.set(false, forKey: PresentationPlayer.effectsKey)
+        defaults.set(true, forKey: PresentationPlayer.autoAdvanceKey)
+        workspace.selectPage(0)
+        workspace.showCurrentPage()
+        let plainOrder = visited(seconds: 1.0)
+        checks.append(Check(area: area, name: "Без ефектів час слайдів із файла теж діє",
+                            status: plainOrder.prefix(2) == [1, 3] ? .ok : .failed,
+                            detail: "у залі побували \(plainOrder) (чекали початок [1, 3])"))
+        workspace.hideCurrentPage()
+        return checks
+    }
+
+    /// Чотири слайди по 0,4 с, другий схований; у властивостях показу — «по колу».
+    private static func rulesFixture() -> [(name: String, data: Data, deflate: Bool)] {
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        let presentation = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="\(rel)" \
+        xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+        <p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/><p:sldId id="258" r:id="rId3"/><p:sldId id="259" r:id="rId4"/></p:sldIdLst>
+        <p:sldSz cx="12192000" cy="6858000"/></p:presentation>
+        """
+        let rels = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="\(rel)">
+        <Relationship Id="rId1" Type="\(rel)/slide" Target="slides/slide1.xml"/>
+        <Relationship Id="rId2" Type="\(rel)/slide" Target="slides/slide2.xml"/>
+        <Relationship Id="rId3" Type="\(rel)/slide" Target="slides/slide3.xml"/>
+        <Relationship Id="rId4" Type="\(rel)/slide" Target="slides/slide4.xml"/>
+        <Relationship Id="rId9" Type="\(rel)/presProps" Target="presProps.xml"/>
+        </Relationships>
+        """
+        let props = """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:presentationPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="\(rel)" \
+        xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:showPr loop="1" showNarration="1"><p:present/><p:sldAll/></p:showPr></p:presentationPr>
+        """
+        func slide(_ number: Int, colour: String, hidden: Bool) -> String {
+            """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="\(rel)" \
+            xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"\(hidden ? " show=\"0\"" : "")><p:cSld>
+            <p:bg><p:bgPr><a:solidFill><a:srgbClr val="\(colour)"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
+            <p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>
+            <p:sp><p:nvSpPr><p:cNvPr id="2" name="Напис"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr><a:xfrm><a:off x="1000000" y="2500000"/><a:ext cx="10000000" cy="1500000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+            <p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="uk-UA" sz="6000"/><a:t>Слайд \(number)</a:t></a:r></a:p></p:txBody></p:sp>
+            </p:spTree></p:cSld><p:transition advTm="400"/></p:sld>
+            """
+        }
+        let colours = ["C0392B", "27AE60", "2980B9", "8E44AD"]
+        var parts: [(name: String, data: Data, deflate: Bool)] = [
+            ("[Content_Types].xml", Data("""
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Default Extension="xml" ContentType="application/xml"/>
+            <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+            </Types>
+            """.utf8), true),
+            ("ppt/presentation.xml", Data(presentation.utf8), true),
+            ("ppt/_rels/presentation.xml.rels", Data(rels.utf8), true),
+            ("ppt/presProps.xml", Data(props.utf8), true),
+        ]
+        for number in 1...4 {
+            parts.append(("ppt/slides/slide\(number).xml",
+                          Data(slide(number, colour: colours[number - 1], hidden: number == 2).utf8), true))
+        }
+        return parts
     }
 
     private struct Frame {

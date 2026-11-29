@@ -45,6 +45,12 @@ final class NativeShowWorkspace: NSView, NativeListSource {
     private var hideButton: NSButton!
     /// Скільки вставлених звуків і роликів грає — самоперевірці.
     var playingMediaCount: Int { player?.playingMediaCount ?? 0 }
+    /// Номер слайда (з нуля) поточної сторінки в її презентації — для самоперевірки правил показу.
+    var currentSlideNumber: Int? { model.index.flatMap { model.presentationSlide(at: $0)?.slide } }
+    /// Чи слайд у залі зміниться сам (час показу з файла).
+    var autoAdvancePending: Bool { player?.autoAdvanceDeadline != nil }
+    /// Підпис під слайдом — як його бачить оператор.
+    var captionText: String { caption.stringValue }
     /// Показ презентації з переходами, анімацією й медіа (лише для презентацій).
     private var player: PresentationPlayer?
     /// Страницу меняет стрелка «назад»: слайд тогда встаёт собранным и без перехода.
@@ -75,7 +81,9 @@ final class NativeShowWorkspace: NSView, NativeListSource {
         if model.kind == .presentation {
             let player = PresentationPlayer(media: state.media)
             // Автоперехід слайда за його таймером — те саме, що клацання «далі».
-            player.onAdvanceRequest = { [weak self] in _ = self?.step(by: 1) }
+            player.onAdvanceRequest = { [weak self] in self?.advanceFromHall() }
+            // Підпис під слайдом каже, коли слайд зміниться сам (і що «Вручну» це вимикає).
+            player.onAutoAdvanceChange = { [weak self] in self?.followAutoAdvance() }
             self.player = player
         }
         list.source = self
@@ -291,18 +299,45 @@ final class NativeShowWorkspace: NSView, NativeListSource {
     @discardableResult
     func step(by delta: Int, live: Bool = true) -> Bool {
         // Клацання спершу з'їдає крок анімації слайда, що стоїть у залі, і лише потім веде на інший слайд.
-        if live, let player, PresentationPlayer.effectsEnabled, state?.media.still != nil,
+        if live, let player, state?.media.still != nil,
            delta > 0 ? player.advance() : (delta < 0 ? player.retreat() : false) {
             refresh()
             return true
         }
-        guard model.step(by: delta) else { return false }
+        guard stepThroughPresentation(by: delta) || model.step(by: delta) else { return false }
         steppingBack = delta < 0
         defer { steppingBack = false }
         syncLists()
         refresh()
         // Пока показ идёт в зале, листание меняет и то, что видят люди.
         if live, state?.media.still != nil { show() }
+        return true
+    }
+
+    /// Слайд у залі змінюється сам (час із файла). Гортаємо від того слайда, що в залі, а не від сторінки, яку
+    /// оператор тим часом вибрав у списку: інакше зал перескочив би на сторінку поруч із вибраною.
+    private func advanceFromHall() {
+        if let mark = Self.shownPageMark, model.currentPageMark != mark,
+           let position = model.pages.indices.first(where: { model.pageMark(at: $0) == mark }) {
+            model.select(position)
+            syncLists()
+        }
+        _ = step(by: 1)
+    }
+
+    /// Сусідній слайд презентації за правилами показу з файла: схований слайд PowerPoint у показі минає, а після
+    /// останнього, коли у файлі сказано «по колу» (і не ввімкнено «Вручну»), іде перший. `false` — у цьому файлі
+    /// далі нічого: тоді звичайний крок списку (наступний файл чи кінець).
+    private func stepThroughPresentation(by delta: Int) -> Bool {
+        guard abs(delta) == 1, let index = model.index, let reference = model.presentationSlide(at: index) else { return false }
+        let document = reference.document
+        let target = delta > 0
+            ? document.nextShown(after: reference.slide, loop: PresentationPlayer.loops(document))
+            : document.previousShown(before: reference.slide)
+        guard let target else { return false }
+        let range = model.currentRange
+        guard let position = range.first(where: { model.presentationSlide(at: $0)?.slide == target }) else { return false }
+        model.select(position)
         return true
     }
 
@@ -408,8 +443,9 @@ final class NativeShowWorkspace: NSView, NativeListSource {
         if model.kind == .presentation {
             let effects = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleEffects))
             effects.state = PresentationPlayer.effectsEnabled ? .on : .off
+            // «Вручну»: правила показу з файла (час слайдів, по колу) діють самі, а цей перемикач їх вимикає.
             let auto = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleAutoAdvance))
-            auto.state = PresentationPlayer.autoAdvanceEnabled ? .on : .off
+            auto.state = PresentationPlayer.manualAdvance ? .on : .off
             effectsBox = effects
             autoBox = auto
             toolbar.addArrangedSubview(effects)
@@ -421,8 +457,8 @@ final class NativeShowWorkspace: NSView, NativeListSource {
     private func applyEffectCaptions() {
         effectsBox?.title = OurWords.t("Эффекты")
         effectsBox?.toolTip = OurWords.t("Переходы, анимация объектов, звук и видео из презентации. Выключено — слайды показываются неподвижными страницами.")
-        autoBox?.title = OurWords.t("Автопереход")
-        autoBox?.toolTip = OurWords.t("Листать слайды сами, когда в презентации задано время показа")
+        autoBox?.title = OurWords.t("Вручную")
+        autoBox?.toolTip = OurWords.t("Слайды меняются только щелчком: время показа слайдов и повтор по кругу из презентации не действуют. Выключено — как задано в презентации.")
     }
 
     @objc private func toggleEffects() {
@@ -432,7 +468,45 @@ final class NativeShowWorkspace: NSView, NativeListSource {
     }
 
     @objc private func toggleAutoAdvance() {
-        UserDefaults.standard.set(autoBox?.state == .on, forKey: PresentationPlayer.autoAdvanceKey)
+        UserDefaults.standard.set(autoBox?.state != .on, forKey: PresentationPlayer.autoAdvanceKey)
+        player?.settingsChanged()
+        refresh()
+    }
+
+    /// Поки слайд стоїть із часом показу, підпис щосекунди каже, коли він зміниться сам.
+    private var countdown: Timer?
+    private func followAutoAdvance() {
+        countdown?.invalidate()
+        countdown = nil
+        if player?.autoAdvanceDeadline != nil {
+            countdown = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.player?.autoAdvanceDeadline == nil { self.countdown?.invalidate(); self.countdown = nil }
+                    self.refreshCaption()
+                }
+            }
+        }
+        refreshCaption()
+    }
+
+    /// Правила показу з файла біля номера слайда: схований, по колу, коли слайд зміниться сам.
+    private func presentationNotes() -> String {
+        guard let index = model.index, let reference = model.presentationSlide(at: index) else { return "" }
+        var notes: [String] = []
+        if reference.document.slides[reference.slide].hidden { notes.append(OurWords.t("скрытый слайд")) }
+        if PresentationPlayer.loops(reference.document) { notes.append(OurWords.t("по кругу")) }
+        if let deadline = player?.autoAdvanceDeadline, isStillInHall(model.currentPageMark) {
+            let seconds = max(0, Int(deadline.timeIntervalSinceNow.rounded(.up)))
+            notes.append(OurWords.t("дальше само через %s с", "\(seconds)"))
+        }
+        return notes.isEmpty ? "" : " · " + notes.joined(separator: " · ")
+    }
+
+    /// Лише підпис — без решти `refresh` (кожну секунду відліку).
+    private func refreshCaption() {
+        guard model.problem == nil, !model.isEmpty else { return }
+        refresh()
     }
 
     // MARK: - Слайд-шоу
@@ -608,9 +682,9 @@ final class NativeShowWorkspace: NSView, NativeListSource {
         let mark = model.currentPageMark
         if !isStillInHall(mark) { SlideFocus.shared.dropForNewPage() }
         Self.shownPageMark = mark
-        if let player, PresentationPlayer.effectsEnabled, let index = model.index,
+        if let player, let index = model.index,
            let reference = model.presentationSlide(at: index),
-           PresentationPlayer.wantsPlayback(reference.document.slides[reference.slide]) {
+           PresentationPlayer.wantsPlayback(reference.document.slides[reference.slide], in: reference.document) {
             player.present(document: reference.document, slideIndex: reference.slide,
                            title: model.currentTitle, fromBack: steppingBack)
         } else {
@@ -652,6 +726,7 @@ final class NativeShowWorkspace: NSView, NativeListSource {
                 line = model.currentTitle + " — "
                     + OurWords.t("%s из %s", "\(local)", "\(range.count)")
                     + (shown ? " · " + OurWords.t("в зале") : "")
+                line += presentationNotes()
             }
         }
         caption.stringValue = line

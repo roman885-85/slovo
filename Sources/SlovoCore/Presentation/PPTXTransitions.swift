@@ -325,20 +325,9 @@ public enum PPTXTransitionRenderer {
         if raw >= 1 { return PPTXRenderer.image(of: new, in: document, size: size, state: newState) }
         if raw <= 0 { return PPTXRenderer.image(of: old, in: document, size: size, state: oldState) }
 
-        // Те, чого на екрані немає (ще не з'явилося ефектом, значок звуку), у перетіканні не бере участі.
-        func shown(_ slide: PPTXDocument.Slide, _ state: PPTXPlaybackState?) -> [PPTXDocument.Shape] {
-            let hidden = Set(slide.timeline.media.filter(\.hiddenInShow).map(\.shapeID))
-            return slide.shapes.filter { shape in
-                if shape.isDecoration { return true }
-                if hidden.contains(shape.id) { return false }
-                if let state, !PPTXRenderer.combined(state: state, for: shape).visible { return false }
-                return true
-            }
-        }
         let oldShapes = shown(old, oldState), newShapes = shown(new, newState)
         let matches = match(oldShapes, newShapes)
-        var matchedOld = Set<Int>()
-        for (_, oldIndex) in matches { matchedOld.insert(oldIndex) }
+        let matchedOld = Set(matches.values)
 
         var layers: [PPTXRenderer.Layer] = []
         // Зникаючі — під усім.
@@ -355,32 +344,48 @@ public enum PPTXTransitionRenderer {
                 continue
             }
             let before = oldShapes[oldIndex]
-            var fromShape = before, toShape = shape
-            let frame = lerp(before.frame, shape.frame, t)
-            let rotation = lerpAngle(before.rotation, shape.rotation, t)
-            for index in 0..<2 {
-                var s = index == 0 ? fromShape : toShape
-                s.frame = frame
-                s.rotation = rotation
-                s.crop = lerp(before.crop, shape.crop, t)
-                if index == 0 { fromShape = s } else { toShape = s }
-            }
-            if sameLook(before, shape) {
-                // Колір заливки пливе між двома значеннями.
-                if case .solid(let a) = before.fill, case .solid(let b) = shape.fill {
-                    toShape.fill = .solid(mix(a, b, t))
-                }
-                layers.append(.init(shape: toShape, state: PPTXShapeState()))
-            } else {
-                var out = PPTXShapeState(), into = PPTXShapeState()
-                out.opacity = 1 - t
-                into.opacity = t
-                layers.append(.init(shape: fromShape, state: out))
-                layers.append(.init(shape: toShape, state: into))
-            }
+            layers.append(contentsOf: morphLayers(before, shape, same: sameLook(before, shape), t: t))
         }
         return PPTXRenderer.compose(backgrounds: [(old.background, 1), (new.background, t)],
                                     layers: layers, document: document, size: size)
+    }
+
+    /// Те, чого на екрані немає (ще не з'явилося ефектом, значок звуку), у перетіканні не бере участі.
+    static func shown(_ slide: PPTXDocument.Slide, _ state: PPTXPlaybackState?) -> [PPTXDocument.Shape] {
+        let hidden = Set(slide.timeline.media.filter(\.hiddenInShow).map(\.shapeID))
+        return slide.shapes.filter { shape in
+            if shape.isDecoration { return true }
+            if hidden.contains(shape.id) { return false }
+            if let state, !PPTXRenderer.combined(state: state, for: shape).visible { return false }
+            return true
+        }
+    }
+
+    /// Шари однієї пари на частці `t`: рамка, поворот і обрізка пливуть; однаковий вигляд — один шар (колір
+    /// заливки пливе), інакше стара розчиняється в нову.
+    static func morphLayers(_ before: PPTXDocument.Shape, _ shape: PPTXDocument.Shape, same: Bool,
+                            t: Double) -> [PPTXRenderer.Layer] {
+        var fromShape = before, toShape = shape
+        let frame = lerp(before.frame, shape.frame, t)
+        let rotation = lerpAngle(before.rotation, shape.rotation, t)
+        for index in 0..<2 {
+            var s = index == 0 ? fromShape : toShape
+            s.frame = frame
+            s.rotation = rotation
+            s.crop = lerp(before.crop, shape.crop, t)
+            if index == 0 { fromShape = s } else { toShape = s }
+        }
+        if same {
+            // Колір заливки пливе між двома значеннями.
+            if case .solid(let a) = before.fill, case .solid(let b) = shape.fill {
+                toShape.fill = .solid(mix(a, b, t))
+            }
+            return [.init(shape: toShape, state: PPTXShapeState())]
+        }
+        var out = PPTXShapeState(), into = PPTXShapeState()
+        out.opacity = 1 - t
+        into.opacity = t
+        return [.init(shape: fromShape, state: out), .init(shape: toShape, state: into)]
     }
 
     /// Пари «новий ← старий». Збіг за ім'ям `!!…`, за тією самою картинкою, тим самим текстом, потім за видом.
@@ -434,7 +439,7 @@ public enum PPTXTransitionRenderer {
     }
 
     /// Чи однаковий вигляд (картинка, текст) — тоді досить одного шару, а не перетікання двох.
-    private static func sameLook(_ a: PPTXDocument.Shape, _ b: PPTXDocument.Shape) -> Bool {
+    static func sameLook(_ a: PPTXDocument.Shape, _ b: PPTXDocument.Shape) -> Bool {
         if plainText(a) != plainText(b) { return false }
         switch (a.fill, b.fill) {
         case (.picture(let pa), .picture(let pb)): return pa == pb
@@ -444,27 +449,27 @@ public enum PPTXTransitionRenderer {
         }
     }
 
-    private static func lerp(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
+    static func lerp(_ a: Double, _ b: Double, _ t: Double) -> Double { a + (b - a) * t }
 
-    private static func lerp(_ a: CGRect, _ b: CGRect, _ t: Double) -> CGRect {
+    static func lerp(_ a: CGRect, _ b: CGRect, _ t: Double) -> CGRect {
         CGRect(x: lerp(a.minX, b.minX, t), y: lerp(a.minY, b.minY, t),
                width: lerp(a.width, b.width, t), height: lerp(a.height, b.height, t))
     }
 
-    private static func lerp(_ a: PPTXDocument.Crop, _ b: PPTXDocument.Crop, _ t: Double) -> PPTXDocument.Crop {
+    static func lerp(_ a: PPTXDocument.Crop, _ b: PPTXDocument.Crop, _ t: Double) -> PPTXDocument.Crop {
         PPTXDocument.Crop(left: lerp(a.left, b.left, t), top: lerp(a.top, b.top, t),
                           right: lerp(a.right, b.right, t), bottom: lerp(a.bottom, b.bottom, t))
     }
 
     /// Поворот найкоротшим шляхом.
-    private static func lerpAngle(_ a: Double, _ b: Double, _ t: Double) -> Double {
+    static func lerpAngle(_ a: Double, _ b: Double, _ t: Double) -> Double {
         var delta = (b - a).truncatingRemainder(dividingBy: 360)
         if delta > 180 { delta -= 360 }
         if delta < -180 { delta += 360 }
         return a + delta * t
     }
 
-    private static func mix(_ a: CGColor, _ b: CGColor, _ t: Double) -> CGColor {
+    static func mix(_ a: CGColor, _ b: CGColor, _ t: Double) -> CGColor {
         let space = CGColorSpaceCreateDeviceRGB()
         let ca = a.converted(to: space, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0, 1]
         let cb = b.converted(to: space, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0, 1]
@@ -474,7 +479,7 @@ public enum PPTXTransitionRenderer {
                        blue: ca[2] + (cb[2] - ca[2]) * t, alpha: alphaA + (alphaB - alphaA) * t)
     }
 
-    private static func colorDistance(_ a: CGColor, _ b: CGColor) -> Double {
+    static func colorDistance(_ a: CGColor, _ b: CGColor) -> Double {
         let space = CGColorSpaceCreateDeviceRGB()
         let ca = a.converted(to: space, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0]
         let cb = b.converted(to: space, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0]

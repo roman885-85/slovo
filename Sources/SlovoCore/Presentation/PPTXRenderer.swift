@@ -70,24 +70,47 @@ public enum PPTXRenderer {
                                document: PPTXDocument,
                                size: CGSize,
                                overlays: [Int: CGImage] = [:]) -> CGImage? {
+        guard let context = canvas(size) else { return nil }
+        drawBackgrounds(backgrounds, document: document, context: context, size: size)
+        for layer in layers {
+            drawLayer(layer, document: document, context: context, size: size, overlays: overlays)
+        }
+        return context.makeImage()
+    }
+
+    /// Прозоре полотно слайда: верх угорі (Y вниз), простір пристрою, як у кадру залу. `origin` — який кут слайда
+    /// лягає в лівий верхній кут полотна (для картинки однієї фігури, а не всього слайда).
+    static func canvas(_ size: CGSize, origin: CGPoint = .zero) -> CGContext? {
         let width = Int(size.width.rounded()), height = Int(size.height.rounded())
         guard width > 0, height > 0 else { return nil }
-
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue
             | CGBitmapInfo.byteOrder32Little.rawValue)
         guard let context = CGContext(data: nil, width: width, height: height,
                                       bitsPerComponent: 8, bytesPerRow: width * 4,
                                       space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: info.rawValue) else { return nil }
-
         // Слайд малюється згори вниз, як його читає людина, а CoreGraphics
         // рахує знизу вгору. Перевертаємо один раз тут, а не в кожному
         // місці: інакше текст неминуче опиниться догори ногами.
         context.translateBy(x: 0, y: size.height)
         context.scaleBy(x: 1, y: -1)
+        if origin != .zero { context.translateBy(x: -origin.x, y: -origin.y) }
+        return context
+    }
 
-        // Білий за умовчанням: у PowerPoint порожній слайд білий, і чорний
-        // прямокутник замість нього читався б як поломка.
+    /// Готова картинка на полотні з Y вниз — не догори ногами.
+    static func drawUpright(_ image: CGImage, in rect: CGRect, context: CGContext) {
+        context.saveGState()
+        context.translateBy(x: rect.minX, y: rect.maxY)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(origin: .zero, size: rect.size))
+        context.restoreGState()
+    }
+
+    /// Фони слайда (кілька — при перетіканні) на полотно, без фігур. Білий за умовчанням: у PowerPoint порожній
+    /// слайд білий, і чорний прямокутник замість нього читався б як поломка.
+    static func drawBackgrounds(_ backgrounds: [(fill: PPTXDocument.Fill, alpha: Double)],
+                                document: PPTXDocument, context: CGContext, size: CGSize) {
         context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
         context.fill(CGRect(origin: .zero, size: size))
         for background in backgrounds {
@@ -97,15 +120,10 @@ public enum PPTXRenderer {
                  document: document, context: context, size: size)
             context.restoreGState()
         }
-
-        for layer in layers {
-            drawLayer(layer, document: document, context: context, size: size, overlays: overlays)
-        }
-        return context.makeImage()
     }
 
-    private static func drawLayer(_ layer: Layer, document: PPTXDocument, context: CGContext,
-                                  size: CGSize, overlays: [Int: CGImage]) {
+    static func drawLayer(_ layer: Layer, document: PPTXDocument, context: CGContext,
+                          size: CGSize, overlays: [Int: CGImage]) {
         let shape = layer.shape
         let state = layer.state
         guard state.visible, state.opacity > 0.001, state.scaleX > 0.0001, state.scaleY > 0.0001 else { return }

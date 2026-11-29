@@ -44,6 +44,8 @@ public sealed partial class PPTXDocument
         public PPTXTransition Transition { get; init; } = PPTXTransition.Cut;
         /// Анімація об'єктів у слайді (`<p:timing>`).
         public PPTXTimeline Timeline { get; init; } = PPTXTimeline.Empty;
+        /// Схований слайд (`<p:sld show="0">`): PowerPoint у показі його минає, а відкрити можна лише вибравши.
+        public bool Hidden { get; init; }
 
         private IReadOnlySet<int>? hiddenInShow;
         /// Фігури, які під час показу не малюються (`display="0"` у вузлі звуку: значок звуку «сховати під час показу»).
@@ -51,6 +53,17 @@ public sealed partial class PPTXDocument
         public IReadOnlySet<int> HiddenInShow => hiddenInShow ??= Timeline.Media
             .Where(node => node.HiddenInShow && !Shapes.Any(shape => shape.Id == node.ShapeID && shape.IsVideo))
             .Select(node => node.ShapeID).ToHashSet();
+    }
+
+    /// Як показувати слайди — «Показ слайдів → Настроїти показ» у PowerPoint (`ppt/presProps.xml`, `p:showPr`).
+    public sealed class ShowSettings
+    {
+        /// «Безперервний цикл до натискання Esc» (`loop="1"`) чи показ у кіоску: після останнього — знову перший.
+        public bool Loop;
+        /// «Час показу слайдів»: `useTimings="0"` — «вручну», час слайдів не діє.
+        public bool UseTimings = true;
+        /// Показ у кіоску (`p:kiosk`): слайди йдуть самі по колу.
+        public bool Kiosk;
     }
 
     /// Вставлений звук чи ролик: де лежать байти й як грати.
@@ -227,6 +240,8 @@ public sealed partial class PPTXDocument
     public IReadOnlyList<Slide> Slides { get; }
     /// Імена частин зі слайдами — потрібні для повідомлень і перевірки.
     public IReadOnlyList<string> SlideParts { get; }
+    /// Правила показу з файла: цикл і чи діє час слайдів.
+    public ShowSettings Show { get; } = new();
 
     public int Count => Slides.Count;
 
@@ -303,6 +318,48 @@ public sealed partial class PPTXDocument
         themeEffects = ReadThemeEffects(archive, theme);
         (themePart, themeBackgroundStyles, themeRelations) = ReadThemeBackgrounds(archive);
         Slides = parts.Select(ReadSlide).ToList();
+        Show = ReadShowSettings();
+    }
+
+    /// Наступний слайд показу після `index`: схований (`show="0"`) минаємо, як PowerPoint; після останнього — перший,
+    /// якщо `loop`. `null` — далі нічого.
+    public int? NextShown(int index, bool loop)
+    {
+        var candidate = index + 1;
+        for (var turn = 0; turn < Slides.Count; turn++)
+        {
+            if (candidate >= Slides.Count)
+            {
+                if (!loop) return null;
+                candidate = 0;
+            }
+            if (!Slides[candidate].Hidden) return candidate == index && !loop ? null : candidate;
+            candidate++;
+        }
+        return null;
+    }
+
+    /// Попередній показаний слайд перед `index` (схований минаємо); `null` — це перший.
+    public int? PreviousShown(int index)
+    {
+        for (var candidate = index - 1; candidate >= 0; candidate--)
+            if (!Slides[candidate].Hidden) return candidate;
+        return null;
+    }
+
+    /// `p:showPr` з `ppt/presProps.xml` (немає — за умовчанням PowerPoint).
+    private ShowSettings ReadShowSettings()
+    {
+        var result = new ShowSettings();
+        var part = archive.Names.FirstOrDefault(name => name.ToLowerInvariant() == "ppt/presprops.xml");
+        if (part == null || Text(part) is not { } xml || ParseXml(xml) is not { } props
+            || First(props, "//*[local-name()='showPr']") is not { } settings) return result;
+        result.Loop = Attr(settings, "loop") == "1";
+        result.UseTimings = Attr(settings, "useTimings") != "0";
+        result.Kiosk = First(settings, "./*[local-name()='kiosk']") != null;
+        // У кіоску PowerPoint сам іде по колу і за часом слайдів, хоч би що стояло в галочках.
+        if (result.Kiosk) { result.Loop = true; result.UseTimings = true; }
+        return result;
     }
 
     private string? Text(string part)
@@ -467,6 +524,7 @@ public sealed partial class PPTXDocument
         {
             Transition = PPTXTransition.Read(root),
             Timeline = PPTXTimeline.Read(root),
+            Hidden = Attr(root, "show") == "0",
         };
     }
 

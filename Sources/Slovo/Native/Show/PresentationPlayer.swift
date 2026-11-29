@@ -4,30 +4,48 @@ import VideoToolbox
 import SlovoCore
 
 /// Показ презентації з тим, що PowerPoint робить у часі: перехід між слайдами, анімація об'єктів за клацаннями,
-/// вставлені звук і відео.
+/// вставлені звук і відео, зміна слайдів за часом із файла.
 ///
 /// Зал отримує готові кадри тією самою дорогою, що й нерухома сторінка (`MediaPlayerModel.pushStillFrame`), тому
 /// анімація одразу йде і на проектор, і в передпоказ, і в мережеву трансляцію — нових вікон і шарів немає.
-/// Кадри малюються поза головним потоком, а якщо малювання не встигає, зайвий такт просто пропускається.
+/// Кадри малюються поза головним потоком: крок анімації й morph — з готових шарів і картинок фігур, які складає
+/// відеокарта (`PPTXStepPlan`, `PPTXMorphPlan`); наступний крок і наступний слайд готуються заздалегідь, поки слайд
+/// стоїть. Якщо малювання не встигає, зайвий такт просто пропускається.
 ///
-/// Усе вимикається одним перемикачем «Ефекти» біля слайд-шоу: тоді презентація показується нерухомими сторінками,
-/// як раніше.
+/// Перемикачі біля слайд-шоу: «Ефекти» (вимкнено — нерухомі сторінки) і «Вручну» (час слайдів і цикл із файла не
+/// діють — слайди міняються лише клацанням).
 @MainActor
 final class PresentationPlayer {
 
     static let effectsKey = "presentationEffects"
+    /// Зберігає «правила файла діють» (true) — перемикач «Вручну» показує протилежне.
     static let autoAdvanceKey = "presentationAutoAdvance"
 
     static var effectsEnabled: Bool {
         UserDefaults.standard.object(forKey: effectsKey) as? Bool ?? true
     }
+    /// Час слайдів і цикл із файла діють (перемикач «Вручну» вимкнено).
     static var autoAdvanceEnabled: Bool {
         UserDefaults.standard.object(forKey: autoAdvanceKey) as? Bool ?? true
+    }
+    static var manualAdvance: Bool { !autoAdvanceEnabled }
+
+    /// Чи діють у цьому файлі час слайдів: перемикач «Вручну» вимкнено і в самому файлі не сказано «вручну».
+    static func usesTimings(_ document: PPTXDocument) -> Bool {
+        autoAdvanceEnabled && document.show.useTimings
+    }
+    /// Чи йде показ по колу: так сказано у файлі (цикл чи кіоск) і перемикач «Вручну» вимкнено.
+    static func loops(_ document: PPTXDocument) -> Bool {
+        autoAdvanceEnabled && document.show.loop
     }
 
     private weak var media: MediaPlayerModel?
     /// Автоперехід за таймером слайда: просить воркспейс гортнути.
     var onAdvanceRequest: (() -> Void)?
+    /// Таймер автопереходу поставлено чи знято — підпис під слайдом каже, коли слайд зміниться сам.
+    var onAutoAdvanceChange: (() -> Void)?
+    /// Коли слайд зміниться сам (час із файла); `nil` — чекає клацання.
+    private(set) var autoAdvanceDeadline: Date?
 
     init(media: MediaPlayerModel) { self.media = media }
 
@@ -41,6 +59,8 @@ final class PresentationPlayer {
     /// Останній кадр, який віддали залу: якщо там уже щось інше, анімація зупиняється.
     private var lastDelivered: CGImage?
     private var lastSlide: (document: PPTXDocument, index: Int)?
+    /// Лічильник того, що показано: кадр, домальований у фоні для старого стану, у зал не йде.
+    private var epoch = 0
 
     private var slide: PPTXDocument.Slide? {
         guard let document, document.slides.indices.contains(slideIndex) else { return nil }
@@ -56,13 +76,14 @@ final class PresentationPlayer {
         return still === lastDelivered
     }
 
-    /// Чи слайду потрібен програвач: перехід, кроки анімації чи вставлене медіа.
-    static func wantsPlayback(_ slide: PPTXDocument.Slide) -> Bool {
+    /// Чи слайду потрібен програвач: перехід, кроки анімації, вставлене медіа чи зміна за часом.
+    static func wantsPlayback(_ slide: PPTXDocument.Slide, in document: PPTXDocument) -> Bool {
+        // Слайд зі зміною за часом: сам він може нічого не малювати, але гортатися за таймером має — і тоді, коли
+        // ефекти вимкнено (час слайдів — правило показу, а не ефект).
+        if usesTimings(document), slide.transition.advanceAfter != nil { return true }
         guard effectsEnabled else { return false }
         if !slide.transition.isInstant { return true }
         if !slide.timeline.steps.isEmpty { return true }
-        // Слайд лише з автопереходом за часом: сам він нічого не малює, але гортатися за таймером має.
-        if autoAdvanceEnabled, slide.transition.advanceAfter != nil { return true }
         return slide.shapes.contains { $0.media != nil }
     }
 
@@ -75,48 +96,51 @@ final class PresentationPlayer {
         let previousHall = media.still
         let previousSlide = isHoldingHall ? lastSlide : nil
         let previousCompleted = completed
-        let previousState: PPTXPlaybackState? = previousSlide.flatMap { ref in
-            ref.document.slides.indices.contains(ref.index)
-                ? ref.document.slides[ref.index].timeline.state(of: ref.document.slides[ref.index],
-                                                                 completed: previousCompleted)
-                : nil
-        }
 
         cancelJob()
         retireMediaForNewSlide()
+        epoch += 1
         self.document = document
         self.slideIndex = slideIndex
         let slide = document.slides[slideIndex]
-        self.completed = fromBack ? slide.timeline.steps.count : 0
+        let effects = Self.effectsEnabled
+        // Ефекти вимкнено — слайд одразу зібраний, без переходу й кроків (лише час слайдів).
+        self.completed = (fromBack || !effects) ? slide.timeline.steps.count : 0
         self.title = title
         let height = 1080.0
         size = CGSize(width: (height * document.canvasSize.width / max(document.canvasSize.height, 1)).rounded(),
                       height: height)
         lastSlide = (document, slideIndex)
 
-        guard let target = renderStatic(completed: completed) else { return }
-        let transition = fromBack ? PPTXTransition.cut : slide.transition
+        guard let target = preparedImage(document: document, index: slideIndex, completed: completed)
+                ?? renderStatic(completed: completed) else { return }
+        let transition = (fromBack || !effects) ? PPTXTransition.cut : slide.transition
 
         if let previousHall, !transition.isInstant {
             lastDelivered = previousHall
+            let size = self.size
+            var effective = transition
             // Старий кадр — той, що зараз у залі; для morph беремо ще й сам попередній слайд цього ж файлу.
+            var morph: PPTXMorphPlan?
             var morphFrom: (slide: PPTXDocument.Slide, state: PPTXPlaybackState?)?
             if transition.kind == .morph, let previousSlide, previousSlide.document === document,
                document.slides.indices.contains(previousSlide.index) {
-                morphFrom = (document.slides[previousSlide.index], previousState)
+                let old = document.slides[previousSlide.index]
+                morph = preparedMorph(document: document, from: previousSlide.index, completed: previousCompleted,
+                                      to: slideIndex)
+                morphFrom = (old, old.timeline.state(of: old, completed: previousCompleted))
             }
-            let size = self.size
-            var effective = transition
-            if transition.kind == .morph, morphFrom == nil {
-                effective.kind = .fade
-            }
+            if transition.kind == .morph, morphFrom == nil { effective.kind = .fade }
             let nextState = slide.timeline.state(of: slide, completed: 0)
+            let box = MorphBox(plan: morph)
             start(job: Job(kind: .transition, duration: max(0.05, transition.duration)),
                   render: { _, progress, _ in
                       if let morphFrom {
-                          return PPTXTransitionRenderer.morphFrame(
-                            from: morphFrom.slide, to: slide, in: document, progress: progress, size: size,
-                            oldState: morphFrom.state, newState: nextState)
+                          if box.plan == nil {
+                              box.plan = PPTXMorphPlan(from: morphFrom.slide, to: slide, in: document, size: size,
+                                                       oldState: morphFrom.state, newState: nextState)
+                          }
+                          return box.plan?.frame(progress: progress)
                       }
                       return PPTXTransitionRenderer.frame(from: previousHall, to: target, transition: effective,
                                                           progress: PPTXTransitionRenderer.eased(progress), size: size)
@@ -153,7 +177,7 @@ final class PresentationPlayer {
             skipJob(running)
             return true
         }
-        guard let slide, completed < slide.timeline.steps.count else { return false }
+        guard Self.effectsEnabled, let slide, completed < slide.timeline.steps.count else { return false }
         runStep(completed)
         return true
     }
@@ -163,57 +187,73 @@ final class PresentationPlayer {
         guard document != nil, isHoldingHall || job != nil else { return false }
         if let running = job, !running.isWatch {
             cancelJob()
-            deliverStatic()
+            epoch += 1
+            deliverExact()
             return true
         }
-        guard completed > 0 else { return false }
+        guard Self.effectsEnabled, completed > 0 else { return false }
         completed -= 1
-        deliverStatic()
-        scheduleAutoAdvance()
+        epoch += 1
+        deliverExact()
+        settleIdle()
         return true
     }
 
     /// Усе зупинити: зал очищено чи там інше.
     func stop() {
         cancelJob()
+        epoch += 1
         for item in embedded.values { item.stop() }
         embedded.removeAll()
         watchdog?.invalidate()
         watchdog = nil
-        advanceTimer?.invalidate()
-        advanceTimer = nil
+        clearAutoAdvance()
         document = nil
         lastDelivered = nil
         lastSlide = nil
     }
 
+    /// Перемикач «Вручну» чи «Ефекти» змінили, поки слайд у залі: таймер ставимо чи знімаємо одразу.
+    func settingsChanged() {
+        guard document != nil, isHoldingHall else { return }
+        scheduleAutoAdvance()
+        prepareAhead()
+    }
+
     // MARK: - Кроки анімації
 
     private func runStep(_ index: Int) {
-        guard let slide, slide.timeline.steps.indices.contains(index) else { settleIdle(); return }
-        advanceTimer?.invalidate()
+        guard let slide, let document, slide.timeline.steps.indices.contains(index) else { settleIdle(); return }
+        clearAutoAdvance()
         let step = slide.timeline.steps[index]
         var job = Job(kind: .step(index), duration: max(0.01, step.duration))
         job.pendingCommands = step.behaviors.enumerated().compactMap { offset, behavior in
             if case .media(let command) = behavior.action { return (offset, behavior.begin, behavior.target.shapeID, command) }
             return nil
         }
-        let document = self.document!
         let size = self.size
+        // Шари й картинки фігур кроку — готові, якщо слайд постояв; ні — складуться на першому кадрі (час кроку
+        // почнеться після нього, тож анімація не перескочить).
+        let box = StepBox(plan: preparedStep(document: document, index: slideIndex, step: index))
         start(job: job,
               render: { time, _, overlays in
+                  if box.plan == nil { box.plan = PPTXStepPlan(slide: slide, document: document, size: size, step: index) }
                   let state = slide.timeline.state(of: slide, completed: index, active: (index, time))
+                  if let plan = box.plan { return plan.frame(state: state, overlays: overlays) }
                   return PPTXRenderer.image(of: slide, in: document, size: size, state: state, overlays: overlays)
               },
               finish: { [weak self] in
                   guard let self else { return }
                   self.completed = index + 1
-                  self.deliverStatic()
+                  self.epoch += 1
+                  // Останній кадр анімації вже в залі; точний (як мініатюра) домальовується у фоні.
+                  self.deliverExact()
                   self.settleIdle()
               })
     }
 
-    /// Після всіх дій: чекаємо клацання, але стежимо за відео й таймером автопереходу.
+    /// Після всіх дій: чекаємо клацання, але стежимо за відео й таймером автопереходу; поки стоїмо — готуємо
+    /// наступний крок і наступний слайд.
     private func settleIdle() {
         scheduleAutoAdvance()
         if embedded.values.contains(where: { $0.isPlaying && $0.hasVideo }), let document, let slide {
@@ -227,17 +267,137 @@ final class PresentationPlayer {
         } else {
             startWatchdogIfNeeded()
         }
+        prepareAhead()
     }
 
     private func scheduleAutoAdvance() {
         advanceTimer?.invalidate()
         advanceTimer = nil
-        guard Self.autoAdvanceEnabled, let seconds = slide?.transition.advanceAfter else { return }
-        advanceTimer = Timer.scheduledTimer(withTimeInterval: max(0.05, seconds), repeats: false) { [weak self] _ in
+        autoAdvanceDeadline = nil
+        defer { onAutoAdvanceChange?() }
+        guard let document, Self.usesTimings(document), let seconds = slide?.transition.advanceAfter else { return }
+        let delay = max(0.05, seconds)
+        autoAdvanceDeadline = Date().addingTimeInterval(delay)
+        advanceTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isHoldingHall else { return }
+                guard let self else { return }
+                self.autoAdvanceDeadline = nil
+                self.onAutoAdvanceChange?()
+                guard self.isHoldingHall else { return }
                 // Клацання, а не просто наступний слайд: крок анімації, що лишився, теж іде.
                 self.onAdvanceRequest?()
+            }
+        }
+    }
+
+    private func clearAutoAdvance() {
+        advanceTimer?.invalidate()
+        advanceTimer = nil
+        if autoAdvanceDeadline != nil {
+            autoAdvanceDeadline = nil
+            onAutoAdvanceChange?()
+        }
+    }
+
+    // MARK: - Наперед
+
+    private final class StepBox: @unchecked Sendable {
+        var plan: PPTXStepPlan?
+        init(plan: PPTXStepPlan?) { self.plan = plan }
+    }
+    private final class MorphBox: @unchecked Sendable {
+        var plan: PPTXMorphPlan?
+        init(plan: PPTXMorphPlan?) { self.plan = plan }
+    }
+
+    /// Готове заздалегідь: план наступного кроку, кадр наступного слайда, morph до нього. Ключ — що саме готували.
+    private var readyStep: (key: String, plan: PPTXStepPlan)?
+    private var readyImage: (key: String, image: CGImage)?
+    private var readyMorph: (key: String, plan: PPTXMorphPlan)?
+    private var preparing = Set<String>()
+    private let prepareQueue = DispatchQueue(label: "ua.church.slovo.presentation-ahead", qos: .userInitiated)
+
+    private func key(_ document: PPTXDocument, _ parts: Any...) -> String {
+        "\(ObjectIdentifier(document).hashValue)|" + parts.map { "\($0)" }.joined(separator: "|") + "|\(Int(size.width))x\(Int(size.height))"
+    }
+
+    private func preparedStep(document: PPTXDocument, index: Int, step: Int) -> PPTXStepPlan? {
+        guard let ready = readyStep, ready.key == key(document, "step", index, step) else { return nil }
+        readyStep = nil
+        return ready.plan
+    }
+
+    private func preparedImage(document: PPTXDocument, index: Int, completed: Int) -> CGImage? {
+        guard let ready = readyImage, ready.key == key(document, "image", index, completed) else { return nil }
+        return ready.image
+    }
+
+    private func preparedMorph(document: PPTXDocument, from: Int, completed: Int, to: Int) -> PPTXMorphPlan? {
+        guard let ready = readyMorph, ready.key == key(document, "morph", from, completed, to) else { return nil }
+        readyMorph = nil
+        return ready.plan
+    }
+
+    /// Поки слайд стоїть: наступний крок (шари й картинки фігур), кадр наступного слайда і, якщо до нього morph, —
+    /// перетікання. Клацання тоді не чекає на малювання.
+    private func prepareAhead() {
+        guard let document, let slide else { return }
+        let size = self.size, index = slideIndex, done = completed
+        let effects = Self.effectsEnabled
+        if effects, done < slide.timeline.steps.count {
+            let wanted = key(document, "step", index, done)
+            if readyStep?.key != wanted, !preparing.contains(wanted) {
+                preparing.insert(wanted)
+                prepareQueue.async { [weak self] in
+                    let plan = PPTXStepPlan(slide: slide, document: document, size: size, step: done)
+                    plan?.warmUp()
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.preparing.remove(wanted)
+                            if let plan { self.readyStep = (wanted, plan) }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        // Кроків не лишилось: наступне клацання веде на наступний слайд цього файла.
+        guard let next = document.nextShown(after: index, loop: Self.loops(document)) else { return }
+        let nextSlide = document.slides[next]
+        let nextCompleted = effects ? 0 : nextSlide.timeline.steps.count
+        let imageKey = key(document, "image", next, nextCompleted)
+        if readyImage?.key != imageKey, !preparing.contains(imageKey) {
+            preparing.insert(imageKey)
+            prepareQueue.async { [weak self] in
+                let state = nextSlide.timeline.state(of: nextSlide, completed: nextCompleted)
+                let image = PPTXRenderer.image(of: nextSlide, in: document, size: size, state: state)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.preparing.remove(imageKey)
+                        if let image { self.readyImage = (imageKey, image) }
+                    }
+                }
+            }
+        }
+        if effects, nextSlide.transition.kind == .morph {
+            let morphKey = key(document, "morph", index, done, next)
+            if readyMorph?.key != morphKey, !preparing.contains(morphKey) {
+                preparing.insert(morphKey)
+                prepareQueue.async { [weak self] in
+                    let plan = PPTXMorphPlan(from: slide, to: nextSlide, in: document, size: size,
+                                             oldState: slide.timeline.state(of: slide, completed: done),
+                                             newState: nextSlide.timeline.state(of: nextSlide, completed: 0))
+                    plan.warmUp()
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.preparing.remove(morphKey)
+                            self.readyMorph = (morphKey, plan)
+                        }
+                    }
+                }
             }
         }
     }
@@ -249,6 +409,8 @@ final class PresentationPlayer {
         var kind: Kind
         var duration: TimeInterval
         var started: TimeInterval = 0
+        /// Перший кадр уже в залі — з нього й іде час ефекту (план міг складатися на першому кадрі).
+        var primed = false
         var pendingCommands: [(index: Int, begin: Double, shapeID: Int, command: String)] = []
         var isWatch: Bool { if case .watch = kind { return true } else { return false } }
     }
@@ -258,7 +420,9 @@ final class PresentationPlayer {
     private var jobFinish: (() -> Void)?
     private var timer: Timer?
     private var generation = 0
-    private var rendering = false
+    /// Скільки кадрів малюється зараз. Два — щоб наступний кадр уже малювався, поки попередній іде в зал:
+    /// по одному виходило ~20 кадрів на секунду замість тридцяти.
+    private var inFlight = 0
     private let renderQueue = DispatchQueue(label: "ua.church.slovo.presentation-frames", qos: .userInteractive)
     private var advanceTimer: Timer?
     private var watchdog: Timer?
@@ -288,7 +452,7 @@ final class PresentationPlayer {
         jobRender = nil
         jobFinish = nil
         generation += 1
-        rendering = false
+        inFlight = 0
     }
 
     private func tick() {
@@ -296,9 +460,10 @@ final class PresentationPlayer {
         // Зал став чужим — гасимо все.
         guard let still = media?.still else { stop(); return }
         if let lastDelivered, still !== lastDelivered { stop(); return }
-        guard !rendering else { return }
+        // Поки не прийшов перший кадр (план міг складатися на ньому) — по одному; далі — два в роботі.
+        guard inFlight < (current.primed ? 2 : 1) else { return }
         let now = CACurrentMediaTime()
-        let time = now - current.started
+        let time = current.primed ? now - current.started : 0
         let progress = current.duration.isFinite ? min(1, time / current.duration) : 0
 
         // Команди звуку й відео, чий час настав.
@@ -315,16 +480,22 @@ final class PresentationPlayer {
         for (id, item) in embedded where item.hasVideo {
             if let frame = item.currentFrame() { overlays[id] = frame }
         }
-        rendering = true
+        inFlight += 1
         let id = generation
         let finishing = progress >= 1
+        if finishing { timer?.invalidate(); timer = nil }
         renderQueue.async { [weak self] in
             let image = render(time, progress, overlays)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.generation == id else { return }
-                    self.rendering = false
+                    self.inFlight -= 1
                     if let image { self.deliver(image) }
+                    if var running = self.job, !running.primed {
+                        running.primed = true
+                        running.started = CACurrentMediaTime()
+                        self.job = running
+                    }
                     if finishing {
                         let done = self.jobFinish
                         self.cancelJob()
@@ -350,8 +521,8 @@ final class PresentationPlayer {
         }
     }
 
-    private func deliver(_ image: CGImage) {
-        media?.pushStillFrame(image)
+    private func deliver(_ image: CGImage, settled: Bool = false) {
+        media?.pushStillFrame(image, settled: settled)
         lastDelivered = media?.still
     }
 
@@ -363,12 +534,26 @@ final class PresentationPlayer {
         return PPTXRenderer.image(of: slide, in: document, size: size, state: state, overlays: overlays)
     }
 
-    private func deliverStatic() {
+    /// Точний кадр поточного стану (як мініатюра) — малюється у фоні й іде в зал, якщо за цей час нічого не
+    /// змінилося. Головний потік не чекає.
+    private func deliverExact() {
+        guard let document, let slide else { return }
         var overlays: [Int: CGImage] = [:]
         for (id, item) in embedded where item.hasVideo {
             if let frame = item.currentFrame() { overlays[id] = frame }
         }
-        if let image = renderStatic(completed: completed, overlays: overlays) { deliver(image) }
+        let size = self.size, count = completed, mark = epoch
+        renderQueue.async { [weak self] in
+            let state = slide.timeline.state(of: slide, completed: count)
+            let image = PPTXRenderer.image(of: slide, in: document, size: size, state: state, overlays: overlays)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, let image, self.epoch == mark, self.job == nil || self.job?.isWatch == true,
+                          self.isHoldingHall else { return }
+                    self.deliver(image, settled: true)
+                }
+            }
+        }
     }
 
     // MARK: - Звук і відео

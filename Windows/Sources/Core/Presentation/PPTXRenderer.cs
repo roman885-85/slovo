@@ -90,8 +90,17 @@ public static class PPTXRenderer
 
         var bitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul));
         using var canvas = new SKCanvas(bitmap);
-        // Білий за умовчанням: у PowerPoint порожній слайд білий, і чорний
-        // прямокутник замість нього читався б як поломка.
+        DrawBackgrounds(backgrounds, document, canvas, size);
+        foreach (var layer in layers) DrawLayer(layer, document, canvas, size, overlays);
+        canvas.Flush();
+        return bitmap;
+    }
+
+    /// Фони слайда (кілька — при перетіканні) на полотно, без фігур. Білий за умовчанням: у PowerPoint порожній
+    /// слайд білий, і чорний прямокутник замість нього читався б як поломка.
+    internal static void DrawBackgrounds(IEnumerable<(PPTXDocument.Fill Fill, double Alpha)> backgrounds, PPTXDocument document,
+                                         SKCanvas canvas, SizeD size)
+    {
         canvas.Clear(SKColors.White);
         var full = new SKRect(0, 0, (float)size.Width, (float)size.Height);
         foreach (var (fill, alpha) in backgrounds)
@@ -100,14 +109,11 @@ public static class PPTXRenderer
             // Напівпрозорий фон (перетікання morph) — прозорістю на малюванні, а не прозорим шаром на весь кадр.
             using (Faded(a)) DrawFill(fill, full, document, canvas, size);
         }
-
-        foreach (var layer in layers) DrawLayer(layer, document, canvas, size, overlays);
-        canvas.Flush();
-        return bitmap;
     }
 
-    private static void DrawLayer(Layer layer, PPTXDocument document, SKCanvas canvas, SizeD size,
-                                  IReadOnlyDictionary<int, SKBitmap>? overlays)
+    /// Одна фігура з її станом анімації на полотно (полотно — у точках слайда розміру `size`).
+    internal static void DrawLayer(Layer layer, PPTXDocument document, SKCanvas canvas, SizeD size,
+                                   IReadOnlyDictionary<int, SKBitmap>? overlays)
     {
         var shape = layer.Shape;
         var state = layer.State;

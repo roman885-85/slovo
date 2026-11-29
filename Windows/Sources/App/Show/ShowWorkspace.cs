@@ -110,16 +110,24 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
         // Ефекти презентації: переходи, анімація, звук і відео. Власник: усе «само» має видимий вимикач.
         if (kind == ShowModel.Kind.Presentation)
         {
-            // Автоперехід слайда за його таймером — те саме, що клацання «далі».
-            _player = new PresentationPlayer(state) { OnAdvanceRequest = () => Step(1) };
+            // Автоперехід слайда за його таймером — те саме, що клацання «далі»; підпис під слайдом каже, коли слайд
+            // зміниться сам (і що «Вручну» це вимикає).
+            _player = new PresentationPlayer(state) { OnAdvanceRequest = () => Step(1), OnAutoAdvanceChange = FollowAutoAdvance };
             _effectsBox = new MacCheckBox("", 13) { IsChecked = PresentationPlayer.EffectsEnabled };
-            _autoBox = new MacCheckBox("", 13) { IsChecked = PresentationPlayer.AutoAdvanceEnabled };
+            // «Вручну»: правила показу з файла (час слайдів, по колу) діють самі, а цей перемикач їх вимикає.
+            // Зберігається в тому самому налаштуванні «автоперехід» навпаки.
+            _autoBox = new MacCheckBox("", 13) { IsChecked = PresentationPlayer.ManualAdvance };
             _effectsBox.Toggled += on =>
             {
                 Defaults.Set(PresentationPlayer.EffectsKey, on);
                 if (!on) _player.Stop();
             };
-            _autoBox.Toggled += on => Defaults.Set(PresentationPlayer.AutoAdvanceKey, on);
+            _autoBox.Toggled += on =>
+            {
+                Defaults.Set(PresentationPlayer.AutoAdvanceKey, !on);
+                _player.SettingsChanged();
+                Refresh();
+            };
             Children.Add(_effectsBox);
             Children.Add(_autoBox);
         }
@@ -171,8 +179,8 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
         {
             _effectsBox.Title = Captions.T("Эффекты");
             ToolTip.SetTip(_effectsBox, Captions.T("Переходы, анимация объектов, звук и видео из презентации. Выключено — слайды показываются неподвижными страницами."));
-            _autoBox.Title = Captions.T("Автопереход");
-            ToolTip.SetTip(_autoBox, Captions.T("Листать слайды сами, когда в презентации задано время показа"));
+            _autoBox.Title = Captions.T("Вручную");
+            ToolTip.SetTip(_autoBox, Captions.T("Слайды меняются только щелчком: время показа слайдов и повтор по кругу из презентации не действуют. Выключено — как задано в презентации."));
         }
         ApplySlideshowCaption();
         InvalidateArrange();
@@ -326,6 +334,12 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
     public PresentationPlayer? Player => _player;
     /// Скільки вставлених звуків і роликів грає — самоперевірці.
     public int PlayingMediaCount => _player?.PlayingMediaCount ?? 0;
+    /// Номер слайда (з нуля) поточної сторінки в її презентації — для самоперевірки правил показу.
+    public int? CurrentSlideNumber => Model.Index is { } index ? Model.PresentationSlide(index)?.Slide : null;
+    /// Чи слайд у залі зміниться сам (час показу з файла).
+    public bool AutoAdvancePending => _player?.AutoAdvanceDeadline != null;
+    /// Підпис під слайдом — як його бачить оператор.
+    public string CaptionText => _caption.Text ?? "";
 
     public void HideCurrentPage() => Hide();
 
@@ -407,17 +421,47 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
     public bool Step(int delta, bool live = true)
     {
         // Клацання спершу з'їдає крок анімації слайда, що стоїть у залі, і лише потім веде на інший слайд.
-        if (live && _player != null && PresentationPlayer.EffectsEnabled && _state.StillShown
+        if (live && _player != null && _state.StillShown
             && (delta > 0 ? _player.Advance() : delta < 0 && _player.Retreat()))
         {
             Refresh();
             return true;
         }
-        if (!Model.Step(delta)) return false;
-        SyncLists();
-        Refresh();
-        if (live && _state.StillShown) Show();
+        if (!StepThroughPresentation(delta) && !Model.Step(delta)) return false;
+        _steppingBack = delta < 0;
+        try
+        {
+            SyncLists();
+            Refresh();
+            if (live && _state.StillShown) Show();
+        }
+        finally
+        {
+            _steppingBack = false;
+        }
         return true;
+    }
+
+    /// Сторінку міняє стрілка «назад»: слайд тоді встає зібраним і без переходу.
+    bool _steppingBack;
+
+    /// Сусідній слайд презентації за правилами показу з файла: схований слайд PowerPoint у показі минає, а після
+    /// останнього, коли у файлі сказано «по колу» (і не ввімкнено «Вручну»), іде перший. `false` — у цьому файлі
+    /// далі нічого: тоді звичайний крок списку (наступний файл чи кінець).
+    bool StepThroughPresentation(int delta)
+    {
+        if (Math.Abs(delta) != 1 || Model.Index is not { } index || Model.PresentationSlide(index) is not { } reference) return false;
+        var document = reference.Document;
+        var target = delta > 0 ? document.NextShown(reference.Slide, PresentationPlayer.Loops(document)) : document.PreviousShown(reference.Slide);
+        if (target is not { } wanted) return false;
+        var (start, count) = Model.CurrentRange;
+        for (var position = start; position < start + count; position++)
+        {
+            if (Model.PresentationSlide(position) is not { } other || other.Slide != wanted || !ReferenceEquals(other.Document, document)) continue;
+            Model.Select(position);
+            return true;
+        }
+        return false;
     }
 
     /// «Показати» на вкладці показу: у зал іде сторінка, а не вірш.
@@ -443,10 +487,10 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
             _player?.Stop();
             _state.ShowStill(path, Model.CurrentTitle);
         }
-        else if (_player != null && PresentationPlayer.EffectsEnabled && Model.PresentationSlide(Model.Index!.Value) is { } reference
-                 && PresentationPlayer.WantsPlayback(reference.Document.Slides[reference.Slide]))
+        else if (_player != null && Model.PresentationSlide(Model.Index!.Value) is { } reference
+                 && PresentationPlayer.WantsPlayback(reference.Document.Slides[reference.Slide], reference.Document))
         {
-            _player.Present(reference.Document, reference.Slide, mark, Model.CurrentTitle);
+            _player.Present(reference.Document, reference.Slide, mark, Model.CurrentTitle, _steppingBack);
         }
         else
         {
@@ -506,24 +550,67 @@ public sealed class ShowWorkspace : LayoutPanel, IRowSource
         var own = Model.ShowKind == ShowModel.Kind.Pictures ? WorkMode.Pictures : WorkMode.Presentation;
         if (_state.Mode == own) PublishPreview();
         var shown = _state.StillShown;
-        var line = Model.Problem ?? "";
-        if (line.Length == 0)
-        {
-            if (Model.IsEmpty) line = Captions.T(Model.ShowKind == ShowModel.Kind.Pictures ? "Картинки не выбраны" : "Презентация не открыта");
-            else
-            {
-                // У презентацій лік — усередині файла: «Слайд 3 з 12».
-                var (start, count) = Model.CurrentRange;
-                var local = (Model.Index ?? start) - start + 1;
-                line = Model.CurrentTitle + " — " + Captions.T("%s из %s", local.ToString(), count.ToString())
-                       + (shown ? " · " + Captions.T("в зале") : "");
-            }
-        }
-        _caption.Text = line;
+        _caption.Text = CaptionLine();
         _caption.Color = Model.Problem == null ? () => Palette.SecondaryLabel : () => Palette.SystemOrange;
         _show.IsEnabled = image != null;
         _hide.IsEnabled = shown;
         InvalidateArrange();
+    }
+
+    /// Рядок стану під кадром: «Слайд 3 — 3 з 12 · у залі», у презентації — і правила показу з файла.
+    string CaptionLine()
+    {
+        var line = Model.Problem ?? "";
+        if (line.Length > 0) return line;
+        if (Model.IsEmpty) return Captions.T(Model.ShowKind == ShowModel.Kind.Pictures ? "Картинки не выбраны" : "Презентация не открыта");
+        // У презентацій лік — усередині файла: «Слайд 3 з 12».
+        var (start, count) = Model.CurrentRange;
+        var local = (Model.Index ?? start) - start + 1;
+        return Model.CurrentTitle + " — " + Captions.T("%s из %s", local.ToString(), count.ToString())
+               + (_state.StillShown ? " · " + Captions.T("в зале") : "")
+               + PresentationNotes();
+    }
+
+    /// Правила показу з файла біля номера слайда: схований, по колу, коли слайд зміниться сам.
+    string PresentationNotes()
+    {
+        if (Model.Index is not { } index || Model.PresentationSlide(index) is not { } reference) return "";
+        var notes = new List<string>();
+        if (reference.Document.Slides[reference.Slide].Hidden) notes.Add(Captions.T("скрытый слайд"));
+        if (PresentationPlayer.Loops(reference.Document)) notes.Add(Captions.T("по кругу"));
+        if (_player?.AutoAdvanceDeadline is { } deadline)
+        {
+            var seconds = Math.Max(0, (int)Math.Ceiling((deadline - DateTime.UtcNow).TotalSeconds));
+            notes.Add(Captions.T("дальше само через %s с", seconds.ToString()));
+        }
+        return notes.Count == 0 ? "" : " · " + string.Join(" · ", notes);
+    }
+
+    /// Поки слайд стоїть із часом показу, підпис щосекунди каже, коли він зміниться сам.
+    Avalonia.Threading.DispatcherTimer? _countdown;
+
+    void FollowAutoAdvance()
+    {
+        _countdown?.Stop();
+        _countdown = null;
+        if (_player?.AutoAdvanceDeadline != null)
+        {
+            _countdown = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _countdown.Tick += (_, _) =>
+            {
+                if (_player?.AutoAdvanceDeadline == null) { _countdown?.Stop(); _countdown = null; }
+                RefreshCaption();
+            };
+            _countdown.Start();
+        }
+        RefreshCaption();
+    }
+
+    /// Лише підпис — без решти `Refresh` (кожну секунду відліку).
+    void RefreshCaption()
+    {
+        if (Model.Problem != null || Model.IsEmpty) return;
+        _caption.Text = CaptionLine();
     }
 
     /// Передпоказ своєї вкладки — вибрана сторінка.

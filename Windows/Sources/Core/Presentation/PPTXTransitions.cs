@@ -405,18 +405,6 @@ public static class PPTXTransitionRenderer
         if (raw >= 1) return PPTXRenderer.Image(@new, document, size, newState);
         if (raw <= 0) return PPTXRenderer.Image(old, document, size, oldState);
 
-        // Те, чого на екрані немає (ще не з'явилося ефектом, значок звуку), у перетіканні не бере участі.
-        static List<PPTXDocument.Shape> Shown(PPTXDocument.Slide slide, PPTXPlaybackState? state)
-        {
-            var hidden = slide.HiddenInShow;
-            return slide.Shapes.Where(shape =>
-            {
-                if (shape.IsDecoration) return true;
-                if (hidden.Contains(shape.Id)) return false;
-                if (state != null && !PPTXRenderer.Combined(state, shape).Visible) return false;
-                return true;
-            }).ToList();
-        }
         var oldShapes = Shown(old, oldState);
         var newShapes = Shown(@new, newState);
         var matches = Match(oldShapes, newShapes);
@@ -438,31 +426,51 @@ public static class PPTXTransitionRenderer
                 continue;
             }
             var before = oldShapes[oldIndex];
-            var fromShape = before.Clone();
-            var toShape = shape.Clone();
-            var frame = Lerp(before.Frame, shape.Frame, t);
-            var rotation = LerpAngle(before.Rotation, shape.Rotation, t);
-            var crop = Lerp(before.Crop, shape.Crop, t);
-            foreach (var s in new[] { fromShape, toShape })
-            {
-                s.Frame = frame;
-                s.Rotation = rotation;
-                s.Crop = crop;
-            }
-            if (SameLook(before, shape))
-            {
-                // Колір заливки пливе між двома значеннями.
-                if (before.Fill is PPTXDocument.Fill.Solid a && shape.Fill is PPTXDocument.Fill.Solid b)
-                    toShape.Fill = new PPTXDocument.Fill.Solid(Mix(a.Color, b.Color, t));
-                layers.Add(new PPTXRenderer.Layer(toShape, new PPTXShapeState()));
-            }
-            else
-            {
-                layers.Add(new PPTXRenderer.Layer(fromShape, new PPTXShapeState { Opacity = 1 - t }));
-                layers.Add(new PPTXRenderer.Layer(toShape, new PPTXShapeState { Opacity = t }));
-            }
+            layers.AddRange(MorphLayers(before, shape, SameLook(before, shape), t));
         }
         return PPTXRenderer.Compose(new[] { (old.Background, 1.0), (@new.Background, t) }, layers, document, size);
+    }
+
+    /// Те, чого на екрані немає (ще не з'явилося ефектом, значок звуку), у перетіканні не бере участі.
+    internal static List<PPTXDocument.Shape> Shown(PPTXDocument.Slide slide, PPTXPlaybackState? state)
+    {
+        var hidden = slide.HiddenInShow;
+        return slide.Shapes.Where(shape =>
+        {
+            if (shape.IsDecoration) return true;
+            if (hidden.Contains(shape.Id)) return false;
+            if (state != null && !PPTXRenderer.Combined(state, shape).Visible) return false;
+            return true;
+        }).ToList();
+    }
+
+    /// Шари однієї пари на частці `t`: рамка, поворот і обрізка пливуть; однаковий вигляд — один шар (колір
+    /// заливки пливе), інакше стара розчиняється в нову.
+    internal static List<PPTXRenderer.Layer> MorphLayers(PPTXDocument.Shape before, PPTXDocument.Shape shape, bool same, double t)
+    {
+        var fromShape = before.Clone();
+        var toShape = shape.Clone();
+        var frame = Lerp(before.Frame, shape.Frame, t);
+        var rotation = LerpAngle(before.Rotation, shape.Rotation, t);
+        var crop = Lerp(before.Crop, shape.Crop, t);
+        foreach (var s in new[] { fromShape, toShape })
+        {
+            s.Frame = frame;
+            s.Rotation = rotation;
+            s.Crop = crop;
+        }
+        if (same)
+        {
+            // Колір заливки пливе між двома значеннями.
+            if (before.Fill is PPTXDocument.Fill.Solid a && shape.Fill is PPTXDocument.Fill.Solid b)
+                toShape.Fill = new PPTXDocument.Fill.Solid(Mix(a.Color, b.Color, t));
+            return new List<PPTXRenderer.Layer> { new(toShape, new PPTXShapeState()) };
+        }
+        return new List<PPTXRenderer.Layer>
+        {
+            new(fromShape, new PPTXShapeState { Opacity = 1 - t }),
+            new(toShape, new PPTXShapeState { Opacity = t }),
+        };
     }
 
     /// Пари «новий ← старий». Збіг за ім'ям `!!…`, за тією самою картинкою, тим самим текстом, потім за видом.
@@ -525,7 +533,7 @@ public static class PPTXTransitionRenderer
         string.Join(" ", shape.Paragraphs.Select(paragraph => string.Concat(paragraph.Runs.Select(run => run.Text)))).Trim();
 
     /// Чи однаковий вигляд (картинка, текст) — тоді досить одного шару, а не перетікання двох.
-    private static bool SameLook(PPTXDocument.Shape a, PPTXDocument.Shape b)
+    internal static bool SameLook(PPTXDocument.Shape a, PPTXDocument.Shape b)
     {
         if (PlainText(a) != PlainText(b)) return false;
         return (a.Fill, b.Fill) switch
@@ -538,16 +546,16 @@ public static class PPTXTransitionRenderer
         };
     }
 
-    private static double Lerp(double a, double b, double t) => a + (b - a) * t;
+    internal static double Lerp(double a, double b, double t) => a + (b - a) * t;
 
-    private static RectD Lerp(RectD a, RectD b, double t) =>
+    internal static RectD Lerp(RectD a, RectD b, double t) =>
         new(Lerp(a.X, b.X, t), Lerp(a.Y, b.Y, t), Lerp(a.Width, b.Width, t), Lerp(a.Height, b.Height, t));
 
-    private static PPTXDocument.Crop Lerp(PPTXDocument.Crop a, PPTXDocument.Crop b, double t) =>
+    internal static PPTXDocument.Crop Lerp(PPTXDocument.Crop a, PPTXDocument.Crop b, double t) =>
         new(Lerp(a.Left, b.Left, t), Lerp(a.Top, b.Top, t), Lerp(a.Right, b.Right, t), Lerp(a.Bottom, b.Bottom, t));
 
     /// Поворот найкоротшим шляхом.
-    private static double LerpAngle(double a, double b, double t)
+    internal static double LerpAngle(double a, double b, double t)
     {
         var delta = (b - a) % 360;
         if (delta > 180) delta -= 360;
@@ -555,9 +563,9 @@ public static class PPTXTransitionRenderer
         return a + delta * t;
     }
 
-    private static SlideStyle.RGBA Mix(SlideStyle.RGBA a, SlideStyle.RGBA b, double t) =>
+    internal static SlideStyle.RGBA Mix(SlideStyle.RGBA a, SlideStyle.RGBA b, double t) =>
         new(a.Red + (b.Red - a.Red) * t, a.Green + (b.Green - a.Green) * t, a.Blue + (b.Blue - a.Blue) * t, a.Alpha + (b.Alpha - a.Alpha) * t);
 
-    private static double ColorDistance(SlideStyle.RGBA a, SlideStyle.RGBA b) =>
+    internal static double ColorDistance(SlideStyle.RGBA a, SlideStyle.RGBA b) =>
         Math.Sqrt(Math.Pow(a.Red - b.Red, 2) + Math.Pow(a.Green - b.Green, 2) + Math.Pow(a.Blue - b.Blue, 2)) / Math.Sqrt(3);
 }

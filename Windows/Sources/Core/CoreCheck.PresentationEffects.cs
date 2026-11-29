@@ -332,6 +332,60 @@ internal static class EffectsFixture
         return path;
     }
 
+    /// Чотири слайди по 0,4 с, другий схований; у властивостях показу — «по колу» (`kiosk` — показ у кіоску з
+    /// «вручну» в галочках: кіоск однаково йде по колу й за часом). Як `rulesFixture` на Mac.
+    public static string BuildRules(string folder, bool kiosk = false)
+    {
+        var presentation = $"""
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{Rel}" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+            <p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/><p:sldId id="258" r:id="rId3"/><p:sldId id="259" r:id="rId4"/></p:sldIdLst>
+            <p:sldSz cx="12192000" cy="6858000"/></p:presentation>
+            """;
+        var rels = $"""
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Relationships xmlns="{Rel}">
+            <Relationship Id="rId1" Type="{Rel}/slide" Target="slides/slide1.xml"/>
+            <Relationship Id="rId2" Type="{Rel}/slide" Target="slides/slide2.xml"/>
+            <Relationship Id="rId3" Type="{Rel}/slide" Target="slides/slide3.xml"/>
+            <Relationship Id="rId4" Type="{Rel}/slide" Target="slides/slide4.xml"/>
+            <Relationship Id="rId9" Type="{Rel}/presProps" Target="presProps.xml"/>
+            </Relationships>
+            """;
+        var show = kiosk ? "<p:showPr useTimings=\"0\"><p:kiosk/><p:sldAll/></p:showPr>"
+                         : "<p:showPr loop=\"1\" showNarration=\"1\"><p:present/><p:sldAll/></p:showPr>";
+        var props = $"""
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <p:presentationPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{Rel}" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">{show}</p:presentationPr>
+            """;
+        string Slide(int number, string colour, bool hidden) => $"""
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="{Rel}" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"{(hidden ? " show=\"0\"" : "")}><p:cSld>
+            <p:bg><p:bgPr><a:solidFill><a:srgbClr val="{colour}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
+            <p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>
+            <p:sp><p:nvSpPr><p:cNvPr id="2" name="Напис"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr><a:xfrm><a:off x="1000000" y="2500000"/><a:ext cx="10000000" cy="1500000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+            <p:txBody><a:bodyPr/><a:p><a:r><a:rPr lang="uk-UA" sz="6000"/><a:t>Слайд {number}</a:t></a:r></a:p></p:txBody></p:sp>
+            </p:spTree></p:cSld><p:transition advTm="400"/></p:sld>
+            """;
+        var colours = new[] { "C0392B", "27AE60", "2980B9", "8E44AD" };
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, kiosk ? "правила-кіоск.pptx" : "правила.pptx");
+        if (File.Exists(path)) File.Delete(path);
+        using var zip = ZipFile.Open(path, ZipArchiveMode.Create);
+        var parts = new List<(string Name, string Text)>
+        {
+            ("ppt/presentation.xml", presentation), ("ppt/_rels/presentation.xml.rels", rels), ("ppt/presProps.xml", props),
+        };
+        for (var number = 1; number <= 4; number++) parts.Add(($"ppt/slides/slide{number}.xml", Slide(number, colours[number - 1], number == 2)));
+        foreach (var (name, text) in parts)
+        {
+            using var stream = zip.CreateEntry(name).Open();
+            stream.Write(Encoding.UTF8.GetBytes(text));
+        }
+        return path;
+    }
+
     /// Частка пікселів, що відрізняються більш ніж на 24 за каналом (як `pixelDifference` на Mac).
     public static double PixelDifference(SKBitmap a, SKBitmap b)
     {
@@ -667,6 +721,31 @@ public static partial class CoreCheck
                        $"колір середини кадру {pixel.Red},{pixel.Green},{pixel.Blue} (чекали 10,120,200)");
             }
             Effect("Відсутня частина архіву — порожньо, а не помилка", withPicture.Image("ppt/media/немає.png") == null && withPicture.MediaData("ppt/media/немає.mp3") == null, "обидва нічого");
+
+            // 11. Швидкі кадри: план кроку й morph складають готові шари й картинки фігур — і виходить той самий кадр.
+            CompositorChecks(document);
+
+            // 12. Правила показу з файла: по колу, час слайдів, схований слайд; навігація з ними; кіоск.
+            var rules = new PPTXDocument(EffectsFixture.BuildRules(folder));
+            var parsed = rules.Show.Loop && rules.Show.UseTimings && !rules.Show.Kiosk && rules.Slides[1].Hidden && !rules.Slides[0].Hidden
+                         && rules.Slides.All(slide => slide.Transition.AdvanceAfter is { } after && Math.Abs(after - 0.4) < 1e-9);
+            Effect("Правила показу розібрано (по колу, час слайдів, схований слайд)", parsed,
+                   $"по колу: {rules.Show.Loop}, час: {rules.Show.UseTimings}, схований другий: {rules.Slides[1].Hidden}, "
+                   + $"час слайдів: [{string.Join(", ", rules.Slides.Select(slide => F(slide.Transition.AdvanceAfter ?? -1, "0.0")))}]");
+            int? Next(int index, bool loop) => rules.NextShown(index, loop);
+            var walk = new List<string>();
+            var position = 0;
+            for (var turn = 0; turn < 4; turn++) { position = Next(position, true) ?? -1; walk.Add((position + 1).ToString()); if (position < 0) break; }
+            var navigation = Next(0, true) == 2 && Next(2, true) == 3 && Next(3, true) == 0 && Next(3, false) == null
+                             && rules.PreviousShown(2) == 0 && rules.PreviousShown(0) == null && Next(1, false) == 2;
+            var plain = new PPTXDocument(EffectsFixture.BuildAutoAdvance(folder));
+            var kioskFile = new PPTXDocument(EffectsFixture.BuildRules(folder, kiosk: true));
+            var defaults = !plain.Show.Loop && plain.Show.UseTimings && !plain.Show.Kiosk;
+            var kioskOk = kioskFile.Show.Kiosk && kioskFile.Show.Loop && kioskFile.Show.UseTimings;
+            Effect("Далі/назад минають схований слайд, по колу — знову перший; кіоск іде сам по колу", navigation && defaults && kioskOk,
+                   $"по колу від першого: 1 → {string.Join(" → ", walk)}; з останнього без кола: {(Next(3, false) is { } n ? (n + 1).ToString() : "нічого")}; "
+                   + $"назад з третього: {(rules.PreviousShown(2) is { } p ? (p + 1).ToString() : "нічого")}; без presProps — по колу {plain.Show.Loop}, час {plain.Show.UseTimings}; "
+                   + $"кіоск з useTimings=\"0\" — по колу {kioskFile.Show.Loop}, час {kioskFile.Show.UseTimings}");
         }
         catch (Exception error)
         {
@@ -677,6 +756,90 @@ public static partial class CoreCheck
             try { Directory.Delete(folder, recursive: true); } catch { }
         }
         P($"presentation-effects: {effectsOk} з {effectsAll} пунктів ок, помилок {effectsAll - effectsOk}");
+    }
+
+    /// План кроку (готові шари, картинки фігур) і план morph проти малювання всього слайда щокадру (як
+    /// `compositorChecks` на Mac).
+    private static void CompositorChecks(PPTXDocument document)
+    {
+        var one = document.Slides[0];
+        var two = document.Slides[1];
+        var three = document.Slides[2];
+        var size = new SizeD(1280, 720);
+        using var plan = PPTXStepPlan.Make(one, document, size, 0);
+        using var fly = PPTXStepPlan.Make(one, document, size, 1);
+        if (plan == null || fly == null)
+        {
+            Effect("План кроку анімації складається", false, "плану немає");
+            return;
+        }
+        static double Diff(SKBitmap? a, SKBitmap? b) => a != null && b != null ? EffectsFixture.PixelDifference(a, b) : 1;
+
+        // Кінець кроку — той самий кадр, що й точне малювання; посередині — та сама поява й виліт.
+        var midState = one.Timeline.State(one, 1, (1, 0.25));
+        using (var endExact = PPTXRenderer.Image(one, document, size, one.Timeline.State(one, 1)))
+        using (var endPlan = plan.Frame(one.Timeline.State(one, 0, (0, 10))))
+        using (var midExact = PPTXRenderer.Image(one, document, size, midState))
+        using (var midPlan = fly.Frame(midState))
+        {
+            var endDiff = Diff(endPlan, endExact);
+            var midDiff = Diff(midPlan, midExact);
+            Effect("Кадр кроку з готових шарів — той самий, що й намальований увесь", endDiff < 0.002 && midDiff < 0.01,
+                   $"кінець кроку: різниця {F(endDiff, "0.0000")}, середина вильоту: {F(midDiff, "0.0000")}; картинок фігур {fly.Sprites}, шарів {fly.StillLayers}");
+        }
+
+        // На Mac тут звіряються відеокарта й процесор. У Windows кадр складає лише процесор (растр Skia встигає — див.
+        // `--section presentation-bench`), тож звіряємо саме складання: готовий кадр, покладений як є, і він же з
+        // копією на прозорості 0,5 зверху — той самий кадр.
+        using (var whole = PPTXRenderer.Image(one, document, size, midState))
+        {
+            if (whole == null)
+            {
+                Effect("Складання готових картинок не псує кадр", false, "кадру немає");
+            }
+            else
+            {
+                using var still = SKImage.FromBitmap(whole);
+                var bounds = SKRect.Create(0, 0, still.Width, still.Height);
+                using var same = PPTXFrameAssembler.Render(new[] { new PPTXFrameOp(still, bounds) }, size);
+                using var half = PPTXFrameAssembler.Render(new[] { new PPTXFrameOp(still, bounds), new PPTXFrameOp(still, bounds, 0.5) }, size);
+                var a = Diff(same, whole);
+                var b = Diff(half, whole);
+                Effect("Складання готових картинок не псує кадр (у Windows складає процесор)", a < 0.0001 && b < 0.004,
+                       $"кадр як є: різниця {F(a, "0.0000")} ({BenchDifference(same, whole)}); з копією на 0,5: {F(b, "0.0000")}");
+            }
+        }
+
+        // Morph із готових картинок проти старого (кожна фігура щокадру).
+        using (var morphPlan = new PPTXMorphPlan(two, three, document, size))
+        using (var planMid = morphPlan.Frame(0.5))
+        using (var oldMid = PPTXTransitionRenderer.MorphFrame(two, three, document, 0.5, size))
+        {
+            var morphDiff = Diff(planMid, oldMid);
+            Effect("Morph із готових картинок — той самий кадр", morphDiff < 0.02,
+                   $"різниця посередині {F(morphDiff, "0.0000")}; картинок {morphPlan.SpritePieces}, щокадру {morphPlan.LivePairs}");
+        }
+
+        // Швидкість: кадр із плану проти всього слайда щокадру (маленький пробний слайд, тож запас невеликий; на
+        // справжніх слайдах із фото й тінями — у рази). Медіана з десяти: машина буває завантажена, і поодинокий
+        // кадр, якому не дали процесора, не має вирішувати.
+        static double Millis(Action work)
+        {
+            work();
+            var times = new List<double>();
+            for (var i = 0; i < 10; i++)
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                work();
+                times.Add(clock.Elapsed.TotalMilliseconds);
+            }
+            times.Sort();
+            return times[times.Count / 2];
+        }
+        var wholeMs = Millis(() => PPTXRenderer.Image(one, document, size, midState)?.Dispose());
+        var plannedMs = Millis(() => fly.Frame(midState)?.Dispose());
+        Effect("Кадр кроку з плану не довший за 33 мс (30 кадрів на секунду)", plannedMs < 33,
+               $"план {F(plannedMs, "0.0")} мс, увесь слайд {F(wholeMs, "0.0")} мс (1280×720, медіана з десяти)");
     }
 
     /// Справжній файл: перехід, кроки й медіа кожного слайда та серії кадрів (як `slovo-scan --pptx-play`).
@@ -798,24 +961,121 @@ public static partial class CoreCheck
         var size = new SizeD(Math.Round(height * document.CanvasSize.Width / document.CanvasSize.Height), height);
         if (number < 1 || number > document.Count) { P("немає такого слайда"); return; }
         var slide = document.Slides[number - 1];
+        // Час процесора поруч із часом на годиннику: на завантаженій машині (load 60–100) годинник показує в рази
+        // більше, ніж кадр коштує насправді, — потік просто чекає своєї черги.
         void Measure(string label, int count, Action work)
         {
             work();   // перший прогін — розкодування картинок
+            var process = System.Diagnostics.Process.GetCurrentProcess();
+            var cpuBefore = process.TotalProcessorTime;
             var clock = System.Diagnostics.Stopwatch.StartNew();
             for (var i = 0; i < count; i++) work();
             var ms = clock.Elapsed.TotalMilliseconds / count;
-            Console.Error.WriteLine($"{label}: {ms:0.0} мс на кадр ({1000 / ms:0} кадр/с)");
-            P($"{label}: {F(ms, "0.0")} мс на кадр");
+            process.Refresh();
+            var cpu = (process.TotalProcessorTime - cpuBefore).TotalMilliseconds / count;
+            Console.Error.WriteLine($"{label}: {ms:0.0} мс на кадр ({1000 / ms:0} кадр/с), процесора {cpu:0.0} мс");
+            P($"{label}: {F(ms, "0.0")} мс на кадр, процесора {F(cpu, "0.0")} мс");
         }
+        var output = Environment.GetEnvironmentVariable("SLOVO_BENCH_OUT") is { Length: > 0 } benchOut ? benchOut : null;
+        if (output != null) Directory.CreateDirectory(output);
+        void Save(SKBitmap? bitmap, string name)
+        {
+            if (bitmap == null || output == null) return;
+            using var data = bitmap.Encode(SKEncodedImageFormat.Png, 100);
+            File.WriteAllBytes(Path.Combine(output, name), data.ToArray());
+        }
+        void Line(string text)
+        {
+            Console.Error.WriteLine(text);
+            P(text);
+        }
+        P($"файл: {SwiftPath.LastComponent(file)}, слайд {number} з {document.Count}, кадр {size.Width:0}×{size.Height:0}");
         Measure($"слайд {number} статичний", 10, () => PPTXRenderer.Image(slide, document, size)?.Dispose());
+        // Сам растр Skia: скільки коштує складання — порожній кадр і готова картинка на весь кадр (як є, на 0,5, зі
+        // зсувом на півточки). Це те, що на Mac у CoreGraphics коштувало 18–38 мс і змусило складати на відеокарті.
+        using (var still = PPTXRenderer.Image(slide, document, size))
+        {
+            if (still != null)
+            {
+                using var image = SKImage.FromBitmap(still);
+                var bounds = SKRect.Create(0, 0, image.Width, image.Height);
+                Measure("Skia: порожній кадр", 20, () => PPTXFrameAssembler.Render(Array.Empty<PPTXFrameOp>(), size)?.Dispose());
+                Measure("Skia: картинка на весь кадр", 20, () => PPTXFrameAssembler.Render(new[] { new PPTXFrameOp(image, bounds) }, size)?.Dispose());
+                Measure("Skia: картинка на весь кадр, прозорість 0,5", 20,
+                        () => PPTXFrameAssembler.Render(new[] { new PPTXFrameOp(image, bounds, 0.5) }, size)?.Dispose());
+                Measure("Skia: картинка на весь кадр, зсув на півточки", 20,
+                        () => PPTXFrameAssembler.Render(new[] { new PPTXFrameOp(image, bounds, SKMatrix.CreateTranslation(0.5f, 0.5f)) }, size)?.Dispose());
+            }
+        }
+        // Кроки анімації: старий шлях (увесь слайд щокадру) проти плану (готові шари й картинки фігур).
+        for (var index = 0; index < Math.Min(slide.Timeline.Steps.Count, 3); index++)
+        {
+            var step = slide.Timeline.Steps[index];
+            var middle = slide.Timeline.State(slide, index, (index, step.Duration / 2));
+            Measure($"крок {index + 1}: увесь слайд щокадру", 10, () => PPTXRenderer.Image(slide, document, size, middle)?.Dispose());
+            var built = System.Diagnostics.Stopwatch.StartNew();
+            using var plan = PPTXStepPlan.Make(slide, document, size, index);
+            if (plan == null) continue;
+            var buildMs = built.Elapsed.TotalMilliseconds;
+            Measure($"крок {index + 1}: план (готується {buildMs:0} мс; картинок {plan.Sprites}, щокадру {plan.LiveShapes}, шарів {plan.StillLayers})", 20,
+                    () => plan.Frame(middle)?.Dispose());
+            var end = slide.Timeline.State(slide, index, (index, step.Duration + 1));
+            using (var planEnd = plan.Frame(end))
+            using (var exact = PPTXRenderer.Image(slide, document, size, slide.Timeline.State(slide, index + 1)))
+                Line($"  кінець кроку: план проти точного — {BenchDifference(planEnd, exact)}");
+            var early = slide.Timeline.State(slide, index, (index, step.Duration * 0.3));
+            using (var planEarly = plan.Frame(early))
+            using (var exactEarly = PPTXRenderer.Image(slide, document, size, early))
+            {
+                Line($"  30 % кроку: план проти точного — {BenchDifference(planEarly, exactEarly)}");
+                Save(planEarly, $"step{index + 1}-plan.png");
+                Save(exactEarly, $"step{index + 1}-old.png");
+            }
+        }
         if (number > 1)
         {
             var previous = document.Slides[number - 2];
-            Measure($"morph {number - 1}→{number}", 10, () => PPTXTransitionRenderer.MorphFrame(previous, slide, document, 0.5, size)?.Dispose());
+            Measure($"morph {number - 1}→{number}: увесь кадр щокадру", 10, () => PPTXTransitionRenderer.MorphFrame(previous, slide, document, 0.5, size)?.Dispose());
+            var built = System.Diagnostics.Stopwatch.StartNew();
+            using var morph = new PPTXMorphPlan(previous, slide, document, size);
+            var buildMs = built.Elapsed.TotalMilliseconds;
+            Measure($"morph: план (готується {buildMs:0} мс; картинок {morph.SpritePieces}, щокадру пар {morph.LivePairs})", 20,
+                    () => morph.Frame(0.5)?.Dispose());
+            Measure("morph: з них — шматки, що малюються щокадру (без складання)", 20,
+                    () => { foreach (var op in morph.Ops(0.5)) if (op.Owned) op.Image.Dispose(); });
+            foreach (var t in new[] { 0.25, 0.5, 0.75 })
+            {
+                using var planned = morph.Frame(t);
+                using var old = PPTXTransitionRenderer.MorphFrame(previous, slide, document, t, size);
+                Line($"  morph {t * 100:0} %: план проти старого — {BenchDifference(planned, old)}");
+                if (Math.Abs(t - 0.5) < 0.01)
+                {
+                    Save(planned, $"morph-new-{number}.png");
+                    Save(old, $"morph-old-{number}.png");
+                }
+            }
             using var a = PPTXRenderer.Image(previous, document, size);
             using var b = PPTXRenderer.Image(slide, document, size);
             if (a != null && b != null)
                 Measure("push (готові кадри)", 10, () => PPTXTransitionRenderer.Frame(a, b, new PPTXTransition { Kind = PPTXTransition.TransitionKind.Push, Duration = 1 }, 0.5, size)?.Dispose());
         }
+    }
+
+    /// Наскільки два кадри різні: середня різниця каналів і частка пікселів, що відрізняються більше ніж на 8 з 255
+    /// (як `benchDifference` у slovo-scan).
+    private static string BenchDifference(SKBitmap? a, SKBitmap? b)
+    {
+        if (a == null || b == null || a.Width != b.Width || a.Height != b.Height) return "немає кадру";
+        var x = a.GetPixelSpan();
+        var y = b.GetPixelSpan();
+        long sum = 0, off = 0;
+        var pixels = a.Width * a.Height;
+        for (var i = 0; i < pixels * 4; i += 4)
+        {
+            var d = Math.Max(Math.Abs(x[i] - y[i]), Math.Max(Math.Abs(x[i + 1] - y[i + 1]), Math.Abs(x[i + 2] - y[i + 2])));
+            sum += d;
+            if (d > 8) off++;
+        }
+        return $"середня різниця {F((double)sum / pixels)}, пікселів >8: {F(off * 100.0 / pixels)} %";
     }
 }

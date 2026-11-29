@@ -1278,10 +1278,14 @@ final class MediaPlayerModel: ObservableObject {
 
     /// Кадр анімації слайда презентації: міняє показане одразу, без переходу й без побічних дій
     /// `showStill`. Якщо картинки в залі вже немає (її зняли), кадр нікуди не йде.
-    func pushStillFrame(_ image: CGImage) {
+    ///
+    /// Проміжний кадр (`settled == false`) іде лише в шари залу й у мережу: повна пересборка виводів (текст залу,
+    /// веб-сторінка, NDI зі своїм стилем) тридцять разів на секунду займала головний потік, і анімація йшла ривками.
+    /// Кінцевий кадр ефекту — `settled: true` — пересобирає все, як звичайна сторінка.
+    func pushStillFrame(_ image: CGImage, settled: Bool = false) {
         guard still != nil else { return }
         still = image
-        deliverStill(animated: false)
+        deliverStill(animated: false, quiet: !settled)
     }
 
     /// Перемалювати показане, коли змінилося наближення. Саму картинку не
@@ -1296,7 +1300,7 @@ final class MediaPlayerModel: ObservableObject {
     /// `animated` — чи грати перехід. Наближення точкою фокуса перемальовує
     /// ту саму сторінку десятки разів поспіль, і перехід там був би не
     /// красою, а кашею: лупа має їхати за рукою, а не розчинятися.
-    private func deliverStill(animated: Bool = true) {
+    private func deliverStill(animated: Bool = true, quiet: Bool = false) {
         let previous = shownStill
         let shown = still.map { focusCrop?($0) ?? $0 }
         shownStill = shown
@@ -1318,7 +1322,7 @@ final class MediaPlayerModel: ObservableObject {
             if shown == nil, !sinks.isEmpty { NativeTrace.say("зал: плеєр віддав виводам порожню картинку") }
             onNetworkStill?(shown)
         }
-        syncScreenWindow()
+        if !quiet { syncScreenWindow() }
     }
 
     /// Картинка для сетевой трансляции — та же, что на экране.

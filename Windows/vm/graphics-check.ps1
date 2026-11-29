@@ -24,7 +24,8 @@ function Run($name, $arguments) {
     $p = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -NoNewWindow `
         -RedirectStandardOutput $out -RedirectStandardError (Join-Path $root "$name-err.txt")
     $null = $p.Handle   # без цього PowerShell 5.1 не віддає ExitCode процесу, запущеного без -Wait
-    if (-not $p.WaitForExit(600000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; "ЗАВИСЛО: $name — за 10 хв не скінчилось" }
+    # 30 хв: --effects-check проганяє ефекти й правила показу при кожному з 21 вікна (з 29.11 — 23 пункти, ~1,5 хв на вікно).
+    if (-not $p.WaitForExit(1800000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; "ЗАВИСЛО: $name — за 30 хв не скінчилось" }
     "${name}: код $($p.ExitCode)"
     Get-Content $out -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -Last 2
     Copy-Item $out (Join-Path $back "graphics-check-$name.txt") -Force -ErrorAction SilentlyContinue

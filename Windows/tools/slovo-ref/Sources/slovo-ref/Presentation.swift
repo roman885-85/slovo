@@ -41,6 +41,8 @@ func checkPresentation() {
     print("zip contains \(reader.contains("ppt/presentation.xml")) \(reader.contains("nope")) part \((try? reader.part("nope")) ?? nil == nil ? "nil" : "?") png \((try? reader.part("ppt/media/texture.png"))??.count ?? -1) text \(fnv(((try? reader.text("ppt/slides/slide1.xml")) ?? nil) ?? ""))")
     let document = try! PPTXDocument(fileAt: url)
     print("file \(url.lastPathComponent) canvas \(Double(document.canvasSize.width)) \(Double(document.canvasSize.height)) count \(document.count) parts \(document.slideParts.joined(separator: " "))")
+    // Правила показу (29.11): presProps `showPr` і сховані слайди `show="0"`.
+    print("show loop \(document.show.loop) useTimings \(document.show.useTimings) kiosk \(document.show.kiosk) hidden \(document.slides.indices.filter { document.slides[$0].hidden }.map(String.init).joined(separator: ","))")
     for (index, slide) in document.slides.enumerated() {
         print("slide \(index): bg \(fillText(slide.background)) shapes \(slide.shapes.count)")
         for (number, shape) in slide.shapes.enumerated() {

@@ -59,6 +59,8 @@ public static partial class CoreCheck
 
         var document = new PPTXDocument(file);
         P($"file {SwiftPath.LastComponent(file)} canvas {D(document.CanvasSize.Width)} {D(document.CanvasSize.Height)} count {document.Count} parts {Join(document.SlideParts, " ")}");
+        // Правила показу (29.11): presProps `showPr` і сховані слайди `show="0"`.
+        P($"show loop {(document.Show.Loop ? "true" : "false")} useTimings {(document.Show.UseTimings ? "true" : "false")} kiosk {(document.Show.Kiosk ? "true" : "false")} hidden {Join(Enumerable.Range(0, document.Count).Where(i => document.Slides[i].Hidden).Select(i => i.ToString()), ",")}");
         for (var index = 0; index < document.Slides.Count; index++)
         {
             var slide = document.Slides[index];
