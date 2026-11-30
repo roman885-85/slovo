@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CoreImage
 import CoreText
 import ImageIO
 
@@ -181,6 +182,11 @@ public final class PPTXDocument {
         public var points: [CGPoint] = []
         /// Замкнена ли ломана: частка круга — так, лінія ряду діаграми — ні (вона лише обводиться).
         public var closed = true
+        /// Інші замкнені контури того самого `custGeom` — дірки (рамка з вікном, як у розмітці «Титульний слайд»).
+        /// Заливаються за правилом парно-непарного, як у PowerPoint: там, де контур вкладено, фон просвічує.
+        public var holes: [[CGPoint]] = []
+        /// Тривимірна модель (`am3d:model3d`): малюється з GLB, а не знімком. `nil` — звичайна фігура.
+        public var model: Model3D?
     }
 
     public struct Paragraph {
@@ -375,8 +381,34 @@ public final class PPTXDocument {
         return decoded
     }
 
+    /// Картинки з дуотоном, уже перефарбовані: кожна фарба один раз. Раніше фон з розмітки (повноекранна картинка)
+    /// перефарбовувався на кожному кадрі анімації й перетікання, і кадр ставав у кілька разів довшим.
+    private var tonedImages: [String: CGImage] = [:]
+    private let toneLock = NSLock()
+    private static let toneContext = CIContext(options: nil)
+
+    public func tonedImage(part: String, duotone: Duotone) -> CGImage? {
+        func key(_ c: CGColor) -> String { (c.components ?? []).map { String(format: "%.4f", $0) }.joined(separator: ",") }
+        let id = part + "|" + key(duotone.dark) + "|" + key(duotone.light)
+        toneLock.lock()
+        defer { toneLock.unlock() }
+        if let cached = tonedImages[id] { return cached }
+        guard let base = image(part: part) else { return nil }
+        let filter = CIFilter(name: "CIFalseColor")
+        filter?.setValue(CIImage(cgImage: base), forKey: kCIInputImageKey)
+        filter?.setValue(CIColor(cgColor: duotone.dark), forKey: "inputColor0")
+        filter?.setValue(CIColor(cgColor: duotone.light), forKey: "inputColor1")
+        guard let output = filter?.outputImage,
+              let toned = Self.toneContext.createCGImage(output, from: CGRect(x: 0, y: 0, width: base.width, height: base.height))
+        else { return nil }
+        tonedImages[id] = toned
+        return toned
+    }
+
     private struct CachedImage { let image: CGImage? }
     private var imageCache: [String: CachedImage] = [:]
+    /// GLB-моделі, розібрані один раз; `nil` — файл пошкоджено або його немає.
+    private var modelAssets: [String: Model3DAsset?] = [:]
     private let archiveLock = NSLock()
 
     // MARK: - Розбір одного слайда
@@ -386,6 +418,17 @@ public final class PPTXDocument {
               let document = try? XMLDocument(xmlString: xml, options: Self.xmlOptions),
               let root = document.rootElement() else {
             return Slide(background: .none, shapes: [])
+        }
+        // Слайд може переназвати кольори (`overrideClrMapping`: bg1 — темний, tx1 — світлий, як у «Титульний
+        // слайд»). Усе, що на ньому і в його розмітці, береться з цієї перевірки; після розбору звичайна тема.
+        let savedTheme = theme
+        defer { theme = savedTheme }
+        if let overrides = Self.colourOverride(in: root) {
+            var mapped = theme
+            for (name, target) in overrides {
+                mapped[name] = theme[target] ?? Self.defaultScheme(target)
+            }
+            theme = mapped
         }
         let relations = Self.relations(of: part, in: archive)
 
@@ -575,6 +618,14 @@ public final class PPTXDocument {
                 }
                 let options = (element.children ?? []).compactMap { $0 as? XMLElement }
                 let before = shapes.count
+                // 3D-модель PowerPoint: фігура з GLB, а не знімок. Без файла лишається знімок з mc:Fallback.
+                if let choice = options.first(where: { localName($0) == "Choice" }),
+                   let placed = model3DShape(in: choice, relations: relations, part: part, layout: layout,
+                                             master: master, transform: transform, groups: groups,
+                                             decorationsOnly: decorationsOnly) {
+                    shapes.append(placed)
+                    continue
+                }
                 for option in options where localName(option) == "Fallback" {
                     collect(from: option, into: &shapes, relations: relations, part: part,
                             layout: layout, master: master, transform: transform, decorationsOnly: decorationsOnly,
@@ -613,6 +664,45 @@ public final class PPTXDocument {
         }
     }
 
+    /// Фігура-модель з `mc:Choice`: місце — з `p:graphicFrame`, запасний вигляд — знімок (`raster/blip`).
+    /// `nil`, якщо модель не розпізнано: тоді лишається звичайний знімок з `mc:Fallback`.
+    private func model3DShape(in choice: XMLElement, relations: [String: String], part: String,
+                              layout: XMLElement?, master: XMLElement?, transform: GroupTransform?,
+                              groups: [Int], decorationsOnly: Bool) -> Shape? {
+        guard let frameElement = (try? choice.nodes(inside: ".//*[local-name()='graphicFrame']"))?.first as? XMLElement,
+              let model = Self.model3D(in: frameElement, relations: relations, part: part),
+              var shape = read(shape: frameElement, relations: relations, part: part, layout: layout, master: master)
+        else { return nil }
+        if let raster = (try? frameElement.nodes(inside: ".//*[local-name()='raster']//*[local-name()='blip']"))?
+            .first as? XMLElement, let id = Self.embedID(of: raster), let target = relations[id] {
+            shape.fill = .picture(Self.resolve(target, from: part))
+        }
+        shape.model = model
+        if let transform {
+            let emu = CGRect(x: shape.frame.minX * canvasSize.width, y: shape.frame.minY * canvasSize.height,
+                             width: shape.frame.width * canvasSize.width, height: shape.frame.height * canvasSize.height)
+            let moved = transform.apply(emu)
+            shape.frame = CGRect(x: moved.minX / canvasSize.width, y: moved.minY / canvasSize.height,
+                                 width: moved.width / canvasSize.width, height: moved.height / canvasSize.height)
+            shape.rotation += transform.rotation * 180 / .pi
+        }
+        shape.id = Self.shapeID(of: frameElement)
+        shape.name = Self.shapeName(of: frameElement)
+        shape.ancestry = groups
+        shape.isDecoration = decorationsOnly
+        return shape
+    }
+
+    /// GLB-модель з архіву; розбирається один раз. `nil`, якщо файла немає або він пошкоджений.
+    public func model3DAsset(part: String) -> Model3DAsset? {
+        archiveLock.lock()
+        defer { archiveLock.unlock() }
+        if let cached = modelAssets[part] { return cached }
+        let asset = ((try? archive.part(part)) ?? nil).flatMap { Model3DAsset.load($0) }
+        modelAssets[part] = asset
+        return asset
+    }
+
     private func read(shape element: XMLElement,
                       relations: [String: String],
                       part: String,
@@ -640,7 +730,7 @@ public final class PPTXDocument {
         if let blip = (try? element.nodes(inside: ".//*[local-name()='blipFill']/*[local-name()='blip']"))?
             .first as? XMLElement,
            let id = Self.embedID(of: blip), let target = relations[id] {
-            shapeFill = .picture(Self.resolve(target, from: part))
+            shapeFill = blipFill(blip, path: Self.resolve(target, from: part))
         } else if let properties, Self.hasDirect(properties, name: "noFill") {
             shapeFill = .none
         } else if let properties, let solid = Self.directColor(in: properties, theme: theme) {
@@ -743,6 +833,7 @@ public final class PPTXDocument {
             result.outline = .polygon
             result.points = custom.points
             result.closed = custom.closed
+            result.holes = custom.holes
         }
         // Поля тексту з `bodyPr` (lIns, tIns, rIns, bIns), а коли їх нема на слайді — з розмітки чи зразка, далі
         // за умовчанням PowerPoint: 0,1 дюйма збоку, 0,05 дюйма зверху й знизу. Раніше всім текстовим фігурам
@@ -765,8 +856,8 @@ public final class PPTXDocument {
     }
 
     /// Вершини першого контуру (`custGeom/pathLst/path`) у частках рамки, і чи замкнений він. Криві Безьє
-    /// розбиваємо на відрізки, дуги пропускаємо: для малювання цього досить. Другий і далі контури не беремо.
-    static func customPoints(in element: XMLElement) -> (points: [CGPoint], closed: Bool)? {
+    /// розбиваємо на відрізки, дуги пропускаємо: для малювання цього досить. Наступні контури — дірки.
+    static func customPoints(in element: XMLElement) -> (points: [CGPoint], closed: Bool, holes: [[CGPoint]])? {
         guard let path = (try? element.nodes(forXPath: ".//*[local-name()='custGeom']//*[local-name()='path']"))?
             .first as? XMLElement else { return nil }
         let width = Double(path.attribute(forName: "w")?.stringValue ?? "") ?? 0
@@ -783,14 +874,16 @@ public final class PPTXDocument {
         }
         var outline: [CGPoint] = []
         var closed = false
-        var started = false
+        // Готові контури: перший — сама фігура, решта — дірки.
+        var contours: [(points: [CGPoint], closed: Bool)] = []
         for command in commands {
             switch command.local {
             case "moveTo":
-                // Другий контур не малюємо: один полігон не вміє дірок.
-                if started { return outline.count > 1 ? (outline, closed) : nil }
-                started = true
-                outline += points(of: command)
+                // Новий контур: попередній лишаємо, а не викидаємо, як раніше. Раніш вікно рамки з розмітки
+                // «Титульний слайд» губилося, і замість фіолетового фону виходила суцільна біла заливка.
+                if !outline.isEmpty { contours.append((outline, closed)) }
+                outline = points(of: command)
+                closed = false
             case "lnTo":
                 outline += points(of: command)
             case "cubicBezTo", "quadBezTo":
@@ -821,8 +914,10 @@ public final class PPTXDocument {
                 continue
             }
         }
-        guard outline.count > 1 else { return nil }
-        return (outline, closed)
+        if !outline.isEmpty { contours.append((outline, closed)) }
+        let usable = contours.filter { $0.points.count > 1 }
+        guard let first = usable.first else { return nil }
+        return (first.points, first.closed, usable.dropFirst().map(\.points))
     }
 
     /// Звук чи ролик, вставлений у фігуру: `a:audioFile`/`a:videoFile` (посилання) і `p14:media` (дані в архіві).
@@ -1406,12 +1501,18 @@ public final class PPTXDocument {
             case "shade":
                 let t = value(node)
                 (r, g, b) = (gamma(linear(r) * t), gamma(linear(g) * t), gamma(linear(b) * t))
-            case "lumMod", "lumOff", "satMod", "satOff", "hueOff":
+            case "lumMod", "lumOff", "satMod", "satOff", "hueOff", "hueMod":
                 var (h, sat, l) = hsl(r, g, b)
                 if local == "lumMod" { l = min(1, max(0, l * value(node))) }
                 if local == "lumOff" { l = min(1, max(0, l + value(node))) }
                 if local == "satMod" { sat = min(1, max(0, sat * value(node))) }
                 if local == "satOff" { sat = min(1, max(0, sat + value(node))) }
+                if local == "hueMod" {
+                    // Відтінок множиться на частку кола: дуотон фону «Титульний слайд» (dk2 з hueMod 124 %)
+                    // стає малиновим, а без цього лишався синьо-фіолетовим.
+                    h *= value(node)
+                    h -= h.rounded(.down)
+                }
                 if local == "hueOff" {
                     // Зсув відтінку — у 60 000-х градуса; у SmartArt «різнобарвний» ряд кольорів зроблено саме ним.
                     h += (Double(node.attribute(forName: "val")?.stringValue ?? "") ?? 0) / 21_600_000
@@ -1486,6 +1587,17 @@ public final class PPTXDocument {
                        blue: Double(value & 0xFF) / 255, alpha: 1)
     }
 
+    /// `<a:overrideClrMapping bg1="dk1" tx1="lt1" …/>` слайда: назва схеми → назва кольору теми. Нема — `nil`.
+    static func colourOverride(in root: XMLElement) -> [String: String]? {
+        guard let node = (try? root.nodes(inside: ".//*[local-name()='overrideClrMapping']"))?.first as? XMLElement
+        else { return nil }
+        var map: [String: String] = [:]
+        for name in ["bg1", "tx1", "bg2", "tx2"] {
+            if let target = node.attribute(forName: name)?.stringValue { map[name] = target }
+        }
+        return map.isEmpty ? nil : map
+    }
+
     /// Якщо теми немає, кольори все одно мають бути осмисленими: текст темний,
     /// фон світлий. Порожній слайд краще показати чорним по білому, ніж ніяк.
     static func defaultScheme(_ name: String) -> CGColor? {
@@ -1524,13 +1636,35 @@ public final class PPTXDocument {
         return result
     }
 
+    /// Картинка в заливці фігури чи фону. З дуотоном (або з мозаїкою) — текстура, як у
+    /// теми: PowerPoint перефарбовує картинку в два кольори схеми. Без дуотону — як є.
+    /// Раніше дуотон відкидався, і «Прямокутник 8» з розмітки «Титульний слайд» малювався
+    /// сірою картинкою (або не малювався), а не фіолетовим фоном.
+    private func blipFill(_ blip: XMLElement, path: String, phClr: CGColor? = nil) -> Fill {
+        var duotone: Duotone?
+        if let tone = (try? blip.nodes(forXPath: "./*[local-name()='duotone']"))?.first as? XMLElement {
+            let colours = ((try? tone.nodes(forXPath: "./*")) ?? []).compactMap { $0 as? XMLElement }
+            if colours.count >= 2,
+               let dark = Self.color(ofColour: colours[0], theme: theme, phClr: phClr),
+               let light = Self.color(ofColour: colours[1], theme: theme, phClr: phClr) {
+                duotone = Duotone(dark: dark, light: light)
+            }
+        }
+        var tileScale: Double?
+        if let tile = (try? blip.nodes(forXPath: "../*[local-name()='tile']"))?.first as? XMLElement {
+            tileScale = (Double(tile.attribute(forName: "sx")?.stringValue ?? "") ?? 100_000) / 100_000
+        }
+        guard duotone != nil || tileScale != nil else { return .picture(path) }
+        return .texture(part: path, tileScale: tileScale, duotone: duotone)
+    }
+
     /// Фон частини: слайда, розмітки або зразка.
     private func fill(in root: XMLElement, relations: [String: String], from part: String) -> Fill? {
         guard let background = (try? root.nodes(inside: ".//*[local-name()='bg']"))?
                 .first as? XMLElement else { return nil }
         if let blip = (try? background.nodes(inside: ".//*[local-name()='blip']"))?.first as? XMLElement,
            let id = Self.embedID(of: blip), let target = relations[id] {
-            return .picture(Self.resolve(target, from: part))
+            return blipFill(blip, path: Self.resolve(target, from: part))
         }
         if let solid = Self.solidColor(in: background, theme: theme) { return .solid(solid) }
         // `<p:bgRef idx="1002"><a:schemeClr val="bg2"/>` — посилання на стиль фону

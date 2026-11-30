@@ -136,6 +136,7 @@ public static partial class CoreCheck
         if (only == "presentation-graphics") PresentationGraphics();
         if (only == "presentation-play") PresentationPlay();
         if (only == "presentation-bench") PresentationBench();
+        if (only == "presentation-model3d") PresentationModel3D();
         if (Want("web")) Web(dataPath);
     }
 

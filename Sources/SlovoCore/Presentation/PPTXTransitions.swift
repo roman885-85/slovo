@@ -325,11 +325,15 @@ public enum PPTXTransitionRenderer {
         if raw >= 1 { return PPTXRenderer.image(of: new, in: document, size: size, state: newState) }
         if raw <= 0 { return PPTXRenderer.image(of: old, in: document, size: size, state: oldState) }
 
-        let oldShapes = shown(old, oldState), newShapes = shown(new, newState)
+        let oldAll = shown(old, oldState), newAll = shown(new, newState)
+        let shared = sharedDecorations(oldAll, newAll)
+        let oldShapes = oldAll.indices.filter { !shared.old.contains($0) }.map { oldAll[$0] }
+        let newShapes = newAll.indices.filter { !shared.new.contains($0) }.map { newAll[$0] }
         let matches = match(oldShapes, newShapes)
         let matchedOld = Set(matches.values)
 
-        var layers: [PPTXRenderer.Layer] = []
+        // Спільні прикраси стоять на місці — першими, над фоном.
+        var layers: [PPTXRenderer.Layer] = shared.new.sorted().map { .init(shape: newAll[$0], state: PPTXShapeState()) }
         // Зникаючі — під усім.
         for (index, shape) in oldShapes.enumerated() where !matchedOld.contains(index) {
             var state = PPTXShapeState()
@@ -368,11 +372,21 @@ public enum PPTXTransitionRenderer {
         var fromShape = before, toShape = shape
         let frame = lerp(before.frame, shape.frame, t)
         let rotation = lerpAngle(before.rotation, shape.rotation, t)
+        // 3D-модель: поворот і зсуви йдуть між положеннями двох слайдів (ту саму модель PowerPoint повертає в перетіканні).
+        var model: Model3D?
+        if let a = before.model, let b = shape.model {
+            var m = b
+            m.rotation = PPTXModel3DRenderer.slerpRotation(a.rotation, b.rotation, t)
+            m.preTrans = a.preTrans + (b.preTrans - a.preTrans) * t
+            m.postTrans = a.postTrans + (b.postTrans - a.postTrans) * t
+            model = m
+        }
         for index in 0..<2 {
             var s = index == 0 ? fromShape : toShape
             s.frame = frame
             s.rotation = rotation
             s.crop = lerp(before.crop, shape.crop, t)
+            if model != nil { s.model = model }
             if index == 0 { fromShape = s } else { toShape = s }
         }
         if same {
@@ -414,6 +428,8 @@ public enum PPTXTransitionRenderer {
 
     private static func score(_ a: PPTXDocument.Shape, _ b: PPTXDocument.Shape,
                               _ ta: String, _ tb: String) -> Double {
+        // Та сама 3D-модель (один GLB) на двох слайдах — це одна деталь, що повертається.
+        if let ma = a.model, let mb = b.model { return ma.part == mb.part ? 150 : 0 }
         if a.name.hasPrefix("!!"), a.name == b.name { return 200 }
         if case .picture(let pa) = a.fill, case .picture(let pb) = b.fill { return pa == pb ? 100 : 0 }
         if !ta.isEmpty || !tb.isEmpty {
@@ -438,8 +454,29 @@ public enum PPTXTransitionRenderer {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Прикраси зі зразка чи розмітки, що стоять однаково на обох слайдах (та сама назва, місце й контур), — номери
+    /// в першому і в другому слайді. Вони не перетікають і не розчиняються: лежать на місці, як і в PowerPoint
+    /// (фіолетовий фон і біла рамка «Титульного слайда» лишаються, поки міняється слайд).
+    static func sharedDecorations(_ old: [PPTXDocument.Shape], _ new: [PPTXDocument.Shape]) -> (old: Set<Int>, new: Set<Int>) {
+        var oldIndices = Set<Int>(), newIndices = Set<Int>()
+        for (i, o) in old.enumerated() where o.isDecoration && !o.name.isEmpty {
+            if let j = new.indices.first(where: { index in
+                !newIndices.contains(index) && new[index].isDecoration && new[index].name == o.name
+                    && new[index].frame == o.frame && new[index].outline == o.outline
+            }) {
+                oldIndices.insert(i)
+                newIndices.insert(j)
+            }
+        }
+        return (oldIndices, newIndices)
+    }
+
     /// Чи однаковий вигляд (картинка, текст) — тоді досить одного шару, а не перетікання двох.
     static func sameLook(_ a: PPTXDocument.Shape, _ b: PPTXDocument.Shape) -> Bool {
+        // 3D-модель з того самого GLB — одна й та сама деталь: вона повертається, а не розчиняється.
+        if let ma = a.model, let mb = b.model { return ma.part == mb.part }
+        // Прикраса розмітки з тим самим місцем і назвою — та сама на обох слайдах: стоїть на місці.
+        if a.isDecoration, b.isDecoration, a.name == b.name, a.frame == b.frame { return true }
         if plainText(a) != plainText(b) { return false }
         switch (a.fill, b.fill) {
         case (.picture(let pa), .picture(let pb)): return pa == pb

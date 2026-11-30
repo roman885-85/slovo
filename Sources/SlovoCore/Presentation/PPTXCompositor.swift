@@ -341,13 +341,18 @@ public final class PPTXMorphPlan {
         newSlide = new
         self.oldState = oldState
         self.newState = newState
-        oldBackground = PPTXRenderer.compose(backgrounds: [(old.background, 1)], layers: [], document: document,
+        let oldAll = PPTXTransitionRenderer.shown(old, oldState)
+        let newAll = PPTXTransitionRenderer.shown(new, newState)
+        // Спільні прикраси стоять на місці: вони в обох фонах, а не перетікають.
+        let shared = PPTXTransitionRenderer.sharedDecorations(oldAll, newAll)
+        let staticLayers = shared.new.sorted().map { PPTXRenderer.Layer(shape: newAll[$0], state: PPTXShapeState()) }
+        oldBackground = PPTXRenderer.compose(backgrounds: [(old.background, 1)], layers: staticLayers, document: document,
                                              size: size).map(PPTXPrepared.init)
-        newBackground = PPTXRenderer.compose(backgrounds: [(new.background, 1)], layers: [], document: document,
+        newBackground = PPTXRenderer.compose(backgrounds: [(new.background, 1)], layers: staticLayers, document: document,
                                              size: size).map(PPTXPrepared.init)
 
-        let oldShapes = PPTXTransitionRenderer.shown(old, oldState)
-        let newShapes = PPTXTransitionRenderer.shown(new, newState)
+        let oldShapes = oldAll.indices.filter { !shared.old.contains($0) }.map { oldAll[$0] }
+        let newShapes = newAll.indices.filter { !shared.new.contains($0) }.map { newAll[$0] }
         let matches = PPTXTransitionRenderer.match(oldShapes, newShapes)
         let matchedOld = Set(matches.values)
         func paragraphs(_ shape: PPTXDocument.Shape, _ state: PPTXPlaybackState?) -> [Int: PPTXShapeState.ParagraphState] {
@@ -380,7 +385,9 @@ public final class PPTXMorphPlan {
                 || before.crop.right != shape.crop.right || before.crop.bottom != shape.crop.bottom
             let thin = a.width < 1 || a.height < 1 || b.width < 1 || b.height < 1
                 || before.outline == .line || shape.outline == .line
-            if (hasText && resized) || cropMoves || thin || before.isVideo || shape.isVideo {
+            // 3D-модель міняє поворот: її щокадру малюємо з GLB, а не переносимо готовий знімок.
+            if (hasText && resized) || cropMoves || thin || before.isVideo || shape.isVideo
+                || before.model != nil || shape.model != nil {
                 // Межі — обидва кінці перетікання (з текстом, що за рамкою) і запас на перенос рядків посередині.
                 var region = a.union(b)
                 for (piece, state) in [(before, oldState), (shape, newState)] where !piece.paragraphs.isEmpty {

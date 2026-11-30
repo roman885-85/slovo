@@ -202,6 +202,10 @@ public sealed partial class PPTXDocument
         public List<PointD> Points = new();
         /// Замкнена ламана: частка круга — так, лінія ряду діаграми — ні (вона лише обводиться).
         public bool Closed = true;
+        /// Інші замкнені контури того самого `custGeom` — дірки (рамка з вікном). Заливаються парно-непарним правилом.
+        public List<List<PointD>> Holes = new();
+        /// Тривимірна модель (`am3d:model3d`): малюється з GLB, а не знімком. `null` — звичайна фігура.
+        public Model3D? Model;
 
         /// Копія для перетікання (morph): фігури двох слайдів міняють місце, обрізку й колір не вдруге.
         public Shape Clone() => (Shape)MemberwiseClone();
@@ -248,7 +252,7 @@ public sealed partial class PPTXDocument
     public int Count => Slides.Count;
 
     /// Кольори теми: `schemeClr` посилається на них за іменем.
-    private readonly Dictionary<string, SlideStyle.RGBA> theme;
+    private Dictionary<string, SlideStyle.RGBA> theme;
     /// Шрифти теми: «+mj-lt» (заголовки) і «+mn-lt» (текст) — це не імена
     /// шрифтів, а посилання сюди.
     private readonly (string? Major, string? Minor) themeFonts;
@@ -487,6 +491,19 @@ public sealed partial class PPTXDocument
     private Slide ReadSlide(string part)
     {
         if (Text(part) is not { } xml || ParseXml(xml)?.DocumentElement is not { } root) return new Slide(Fill.None, Array.Empty<Shape>());
+        // Слайд може переназвати кольори (clrMapOvr/overrideClrMapping, як «Титульний слайд»): усе на ньому і в
+        // його розмітці береться з цієї перевірки; після розбору звичайна тема (як на Mac).
+        var savedTheme = theme;
+        try
+        {
+            if (ColourOverride(root) is { } overrides) theme = ApplyColourOverride(theme, overrides);
+            return ReadSlideTree(part, root);
+        }
+        finally { theme = savedTheme; }
+    }
+
+    private Slide ReadSlideTree(string part, XmlElement root)
+    {
         var relations = Relations(part, archive);
 
         // Розмітка і зразок: із них беруться і фон, і місце заповнювачів.
@@ -645,6 +662,13 @@ public sealed partial class PPTXDocument
                     // виходили порожніми.
                     var options = element.ChildNodes.OfType<XmlElement>().ToList();
                     var before = shapes.Count;
+                    // 3D-модель PowerPoint: фігура з GLB, а не знімок. Без файла лишається знімок з mc:Fallback.
+                    if (options.FirstOrDefault(o => o.LocalName == "Choice") is { } modelChoice
+                        && ModelShape(modelChoice, relations, part, layout, master, transform, groups, decorationsOnly) is { } placed)
+                    {
+                        shapes.Add(placed);
+                        break;
+                    }
                     foreach (var option in options.Where(o => o.LocalName == "Fallback"))
                         Collect(option, shapes, relations, part, layout, master, transform, decorationsOnly, groups);
                     if (shapes.Count == before)
@@ -675,6 +699,34 @@ public sealed partial class PPTXDocument
         }
     }
 
+    /// Фігура-модель з `mc:Choice`: місце — з `p:graphicFrame`, запасний вигляд — знімок (`raster/blip`). `null`,
+    /// якщо модель не розпізнано.
+    private Shape? ModelShape(XmlElement choice, Dictionary<string, string> relations, string part, XmlElement? layout,
+                              XmlElement? master, GroupTransform? transform, List<int>? groups, bool decorationsOnly)
+    {
+        if (First(choice, ".//*[local-name()='graphicFrame']") is not { } frame) return null;
+        if (ReadModel3D(frame, relations, part) is not { } model) return null;
+        if (ReadShape(frame, relations, part, layout, master) is not { } shape) return null;
+        if (First(frame, ".//*[local-name()='raster']//*[local-name()='blip']") is { } raster
+            && EmbedID(raster) is { } rasterId && relations.TryGetValue(rasterId, out var rasterTarget))
+            shape.Fill = new Fill.Picture(Resolve(rasterTarget, part));
+        shape.Model = model;
+        if (transform is { } group)
+        {
+            var emu = new RectD(shape.Frame.X * CanvasSize.Width, shape.Frame.Y * CanvasSize.Height,
+                                shape.Frame.Width * CanvasSize.Width, shape.Frame.Height * CanvasSize.Height);
+            var moved = group.Apply(emu);
+            shape.Frame = new RectD(moved.X / CanvasSize.Width, moved.Y / CanvasSize.Height,
+                                    moved.Width / CanvasSize.Width, moved.Height / CanvasSize.Height);
+            shape.Rotation += group.Rotation * 180 / Math.PI;
+        }
+        shape.Id = ShapeID(frame);
+        shape.Name = ShapeName(frame);
+        shape.Ancestry = groups != null ? new List<int>(groups) : new List<int>();
+        shape.IsDecoration = decorationsOnly;
+        return shape;
+    }
+
     private Shape? ReadShape(XmlElement element, Dictionary<string, string> relations, string part,
                              XmlElement? layout, XmlElement? master)
     {
@@ -697,7 +749,7 @@ public sealed partial class PPTXDocument
         var shapeFill = Fill.None;
         if (First(element, ".//*[local-name()='blipFill']/*[local-name()='blip']") is { } blip
             && EmbedID(blip) is { } blipId && relations.TryGetValue(blipId, out var blipTarget))
-            shapeFill = new Fill.Picture(Resolve(blipTarget, part));
+            shapeFill = BlipFill(blip, Resolve(blipTarget, part));
         else if (properties != null && HasDirect(properties, "noFill"))
             shapeFill = Fill.None;
         else if (properties != null && DirectColor(properties, theme) is { } solid)
@@ -826,14 +878,14 @@ public sealed partial class PPTXDocument
             result.Outline = Outline.Polygon;
             result.Points = custom.Points;
             result.Closed = custom.Closed;
+            result.Holes = custom.Holes;
         }
         return result;
     }
 
-    /// Вершини першого контуру (`custGeom/pathLst/path`) у частках рамки, і чи замкнений він — рядок у рядок як
-    /// `customPoints` на Mac. Криві Безьє розбиваємо на 8 відрізків, дуги пропускаємо; другий і далі контури не беремо
-    /// (один многокутник не вміє дірок).
-    internal static (List<PointD> Points, bool Closed)? CustomPoints(XmlElement element)
+    /// Вершини першого контуру (`custGeom/pathLst/path`) у частках рамки, і чи замкнений він, а решта контурів — дірки —
+    /// як `customPoints` на Mac. Криві Безьє розбиваємо на 8 відрізків, дуги пропускаємо.
+    internal static (List<PointD> Points, bool Closed, List<List<PointD>> Holes)? CustomPoints(XmlElement element)
     {
         if (First(element, ".//*[local-name()='custGeom']//*[local-name()='path']") is not { } path) return null;
         var width = SwiftText.ParseDouble(Attr(path, "w") ?? "") ?? 0;
@@ -851,16 +903,17 @@ public sealed partial class PPTXDocument
         }
         var outline = new List<PointD>();
         var closed = false;
-        var started = false;
+        // Готові контури: перший — сама фігура, решта — дірки (як на Mac).
+        var contours = new List<(List<PointD> Points, bool Closed)>();
         foreach (var command in path.ChildNodes.OfType<XmlElement>())
         {
             switch (command.LocalName)
             {
                 case "moveTo":
-                    // Другий контур не малюємо: один многокутник не вміє дірок.
-                    if (started) return outline.Count > 1 ? (outline, closed) : null;
-                    started = true;
-                    outline.AddRange(PointsOf(command));
+                    // Новий контур: попередній лишаємо, а не викидаємо.
+                    if (outline.Count > 0) contours.Add((outline, closed));
+                    outline = new List<PointD>(PointsOf(command));
+                    closed = false;
                     break;
                 case "lnTo":
                     outline.AddRange(PointsOf(command));
@@ -903,7 +956,10 @@ public sealed partial class PPTXDocument
                     break;
             }
         }
-        return outline.Count > 1 ? (outline, closed) : null;
+        if (outline.Count > 0) contours.Add((outline, closed));
+        var usable = contours.Where(c => c.Points.Count > 1).ToList();
+        if (usable.Count == 0) return null;
+        return (usable[0].Points, usable[0].Closed, usable.Skip(1).Select(c => c.Points).ToList());
     }
 
     /// Звук чи ролик, вставлений у фігуру: `a:audioFile`/`a:videoFile` (посилання) і `p14:media` (дані в архіві).
@@ -1539,6 +1595,7 @@ public sealed partial class PPTXDocument
                 case "lumOff":
                 case "satMod":
                 case "satOff":
+                case "hueMod":
                 case "hueOff":
                 {
                     var (h, sat, l) = Hsl(r, g, b);
@@ -1546,6 +1603,12 @@ public sealed partial class PPTXDocument
                     if (local == "lumOff") l = Math.Min(1, Math.Max(0, l + Value(node)));
                     if (local == "satMod") sat = Math.Min(1, Math.Max(0, sat * Value(node)));
                     if (local == "satOff") sat = Math.Min(1, Math.Max(0, sat + Value(node)));
+                    if (local == "hueMod")
+                    {
+                        // Відтінок множиться на частку кола: дуотон фону «Титульний слайд» (dk2 з hueMod 124 %) стає малиновим.
+                        h *= Value(node);
+                        h -= Math.Floor(h);
+                    }
                     if (local == "hueOff")
                     {
                         // Зсув відтінку — у 60 000-х градуса; у SmartArt «різнобарвний» ряд кольорів зроблено саме ним.
@@ -1669,11 +1732,53 @@ public sealed partial class PPTXDocument
     }
 
     /// Фон частини: слайда, розмітки або зразка.
+    /// Картинка в заливці фігури чи фону (як на Mac): з дуотоном або мозаїкою — текстура, інакше — картинка як є.
+    private Fill BlipFill(XmlElement blip, string path, SlideStyle.RGBA? phClr = null)
+    {
+        Duotone? duotone = null;
+        if (First(blip, "./*[local-name()='duotone']") is { } tone)
+        {
+            var colours = tone.ChildNodes.OfType<XmlElement>().ToList();
+            if (colours.Count >= 2 && ColorOfColour(colours[0], theme, phClr) is { } dark
+                && ColorOfColour(colours[1], theme, phClr) is { } light)
+                duotone = new Duotone(dark, light);
+        }
+        double? tileScale = null;
+        if (blip.ParentNode is XmlElement blipFill && First(blipFill, "./*[local-name()='tile']") is { } tile)
+            tileScale = (SwiftText.ParseDouble(Attr(tile, "sx") ?? "") ?? 100_000) / 100_000;
+        if (duotone == null && tileScale == null) return new Fill.Picture(path);
+        return new Fill.Texture(path, tileScale, duotone);
+    }
+
+    /// `<a:overrideClrMapping>` слайда: назва схеми (bg1, tx1, bg2, tx2) → назва кольору теми. Немає — `null`.
+    private static Dictionary<string, string>? ColourOverride(XmlElement root)
+    {
+        if (First(root, ".//*[local-name()='overrideClrMapping']") is not { } node) return null;
+        var map = new Dictionary<string, string>();
+        foreach (var name in new[] { "bg1", "tx1", "bg2", "tx2" })
+            if (Attr(node, name) is { } target) map[name] = target;
+        return map.Count == 0 ? null : map;
+    }
+
+    /// Нова тема з переназваними кольорами: назву кольору теми або умовний колір, якщо її немає (як на Mac).
+    private static Dictionary<string, SlideStyle.RGBA> ApplyColourOverride(Dictionary<string, SlideStyle.RGBA> source,
+                                                                          Dictionary<string, string> overrides)
+    {
+        var mapped = new Dictionary<string, SlideStyle.RGBA>(source);
+        foreach (var (name, target) in overrides)
+        {
+            SlideStyle.RGBA? value = source.TryGetValue(target, out var found) ? found : DefaultScheme(target);
+            if (value is { } colour) mapped[name] = colour;
+            else mapped.Remove(name);
+        }
+        return mapped;
+    }
+
     private Fill? BackgroundFill(XmlElement root, Dictionary<string, string> relations, string part)
     {
         if (First(root, ".//*[local-name()='bg']") is not { } background) return null;
         if (First(background, ".//*[local-name()='blip']") is { } blip && EmbedID(blip) is { } id && relations.TryGetValue(id, out var target))
-            return new Fill.Picture(Resolve(target, part));
+            return BlipFill(blip, Resolve(target, part));
         if (SolidColor(background, theme) is { } solid) return new Fill.Solid(solid);
         // `<p:bgRef idx="1002"><a:schemeClr val="bg2"/>` — посилання на стиль фону
         // теми з кольором, який у той стиль підставляється. Стилі теми — це

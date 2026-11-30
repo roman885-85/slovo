@@ -517,15 +517,20 @@ public sealed class PPTXMorphPlan : IDisposable
         newSlide = @new;
         this.oldState = oldState;
         this.newState = newState;
-        var empty = Array.Empty<PPTXRenderer.Layer>();
-        if (PPTXRenderer.Compose(new[] { (old.Background, 1.0) }, empty, document, size) is { } a) oldBackground = PPTXCompositor.ToImage(a);
+        var oldAll = PPTXTransitionRenderer.Shown(old, oldState);
+        var newAll = PPTXTransitionRenderer.Shown(@new, newState);
+        // Спільні прикраси стоять на місці: вони в обох фонах, а не перетікають (як на Mac, sharedDecorations).
+        var shared = PPTXTransitionRenderer.SharedDecorations(oldAll, newAll);
+        var staticLayers = shared.New.OrderBy(index => index)
+            .Select(index => new PPTXRenderer.Layer(newAll[index], new PPTXShapeState())).ToList();
+        if (PPTXRenderer.Compose(new[] { (old.Background, 1.0) }, staticLayers, document, size) is { } a) oldBackground = PPTXCompositor.ToImage(a);
         // Той самий фон в обох слайдів (звичайно для morph) — один раз: перетікати нічому, а прозора копія на весь
         // кадр коштує стільки ж, скільки решта кадру. Кадр від цього не міняється.
         if (!Equals(old.Background, @new.Background)
-            && PPTXRenderer.Compose(new[] { (@new.Background, 1.0) }, empty, document, size) is { } b) newBackground = PPTXCompositor.ToImage(b);
+            && PPTXRenderer.Compose(new[] { (@new.Background, 1.0) }, staticLayers, document, size) is { } b) newBackground = PPTXCompositor.ToImage(b);
 
-        var oldShapes = PPTXTransitionRenderer.Shown(old, oldState);
-        var newShapes = PPTXTransitionRenderer.Shown(@new, newState);
+        var oldShapes = oldAll.Where((_, index) => !shared.Old.Contains(index)).ToList();
+        var newShapes = newAll.Where((_, index) => !shared.New.Contains(index)).ToList();
         var matches = PPTXTransitionRenderer.Match(oldShapes, newShapes);
         var matchedOld = new HashSet<int>(matches.Values);
         static Dictionary<int, PPTXShapeState.ParagraphState>? Paragraphs(PPTXDocument.Shape shape, PPTXPlaybackState? state) =>
@@ -556,7 +561,9 @@ public sealed class PPTXMorphPlan : IDisposable
             var cropMoves = before.Crop != shape.Crop;
             var thin = ra.Width < 1 || ra.Height < 1 || rb.Width < 1 || rb.Height < 1
                        || before.Outline == PPTXDocument.Outline.Line || shape.Outline == PPTXDocument.Outline.Line;
-            if ((hasText && resized) || cropMoves || thin || before.IsVideo || shape.IsVideo)
+            // 3D-модель міняє поворот: її щокадру малюємо з GLB (живою парою), а не переносимо готовий знімок.
+            if ((hasText && resized) || cropMoves || thin || before.IsVideo || shape.IsVideo
+                || before.Model != null || shape.Model != null)
             {
                 // Межі — обидва кінці перетікання (з текстом, що за рамкою) і запас на перенос рядків посередині.
                 var region = SKRect.Union(ra, rb);

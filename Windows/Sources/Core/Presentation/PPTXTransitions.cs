@@ -405,12 +405,17 @@ public static class PPTXTransitionRenderer
         if (raw >= 1) return PPTXRenderer.Image(@new, document, size, newState);
         if (raw <= 0) return PPTXRenderer.Image(old, document, size, oldState);
 
-        var oldShapes = Shown(old, oldState);
-        var newShapes = Shown(@new, newState);
+        var oldAll = Shown(old, oldState);
+        var newAll = Shown(@new, newState);
+        var shared = SharedDecorations(oldAll, newAll);
+        var oldShapes = oldAll.Where((_, index) => !shared.Old.Contains(index)).ToList();
+        var newShapes = newAll.Where((_, index) => !shared.New.Contains(index)).ToList();
         var matches = Match(oldShapes, newShapes);
         var matchedOld = new HashSet<int>(matches.Values);
 
-        var layers = new List<PPTXRenderer.Layer>();
+        // Спільні прикраси стоять на місці — першими, над фоном.
+        var layers = shared.New.OrderBy(index => index)
+            .Select(index => new PPTXRenderer.Layer(newAll[index], new PPTXShapeState())).ToList();
         // Зникаючі — під усім.
         for (var index = 0; index < oldShapes.Count; index++)
         {
@@ -444,6 +449,31 @@ public static class PPTXTransitionRenderer
         }).ToList();
     }
 
+    /// Прикраси, що однаково стоять на обох слайдах (та сама назва, місце й контур), — їхні номери в першому і в другому
+    /// слайді. Вони не перетікають: лежать на місці, як у PowerPoint (фіолетовий фон і біла рамка «Титульного слайда»
+    /// не міняються, поки міняється слайд). Як `sharedDecorations` на Mac.
+    internal static (HashSet<int> Old, HashSet<int> New) SharedDecorations(IReadOnlyList<PPTXDocument.Shape> old,
+                                                                          IReadOnlyList<PPTXDocument.Shape> @new)
+    {
+        var oldIndices = new HashSet<int>();
+        var newIndices = new HashSet<int>();
+        for (var i = 0; i < old.Count; i++)
+        {
+            var o = old[i];
+            if (!o.IsDecoration || o.Name.Length == 0) continue;
+            for (var j = 0; j < @new.Count; j++)
+            {
+                if (newIndices.Contains(j)) continue;
+                var n = @new[j];
+                if (!n.IsDecoration || n.Name != o.Name || n.Frame != o.Frame || n.Outline != o.Outline) continue;
+                oldIndices.Add(i);
+                newIndices.Add(j);
+                break;
+            }
+        }
+        return (oldIndices, newIndices);
+    }
+
     /// Шари однієї пари на частці `t`: рамка, поворот і обрізка пливуть; однаковий вигляд — один шар (колір
     /// заливки пливе), інакше стара розчиняється в нову.
     internal static List<PPTXRenderer.Layer> MorphLayers(PPTXDocument.Shape before, PPTXDocument.Shape shape, bool same, double t)
@@ -453,11 +483,23 @@ public static class PPTXTransitionRenderer
         var frame = Lerp(before.Frame, shape.Frame, t);
         var rotation = LerpAngle(before.Rotation, shape.Rotation, t);
         var crop = Lerp(before.Crop, shape.Crop, t);
+        // 3D-модель: поворот іде сферично (кватерніони), зсуви — лінійно (як на Mac).
+        Model3D? model = null;
+        if (before.Model is { } modelBefore && shape.Model is { } modelAfter)
+        {
+            model = modelAfter with
+            {
+                Rotation = PPTXModel3DRenderer.SlerpRotation(modelBefore.Rotation, modelAfter.Rotation, t),
+                PreTrans = modelBefore.PreTrans + (modelAfter.PreTrans - modelBefore.PreTrans) * t,
+                PostTrans = modelBefore.PostTrans + (modelAfter.PostTrans - modelBefore.PostTrans) * t,
+            };
+        }
         foreach (var s in new[] { fromShape, toShape })
         {
             s.Frame = frame;
             s.Rotation = rotation;
             s.Crop = crop;
+            if (model != null) s.Model = model;
         }
         if (same)
         {
@@ -508,6 +550,8 @@ public static class PPTXTransitionRenderer
 
     private static double Score(PPTXDocument.Shape a, PPTXDocument.Shape b, string ta, string tb)
     {
+        // Та сама 3D-модель (один GLB) на двох слайдах — одна деталь, що повертається.
+        if (a.Model is { } ma && b.Model is { } mb) return ma.Part == mb.Part ? 150 : 0;
         if (a.Name.StartsWith("!!", StringComparison.Ordinal) && a.Name == b.Name) return 200;
         if (a.Fill is PPTXDocument.Fill.Picture pa && b.Fill is PPTXDocument.Fill.Picture pb) return pa.Part == pb.Part ? 100 : 0;
         if (ta.Length > 0 || tb.Length > 0)
@@ -535,6 +579,10 @@ public static class PPTXTransitionRenderer
     /// Чи однаковий вигляд (картинка, текст) — тоді досить одного шару, а не перетікання двох.
     internal static bool SameLook(PPTXDocument.Shape a, PPTXDocument.Shape b)
     {
+        // 3D-модель з того самого GLB — одна деталь: повертається, а не розчиняється.
+        if (a.Model is { } ma && b.Model is { } mb) return ma.Part == mb.Part;
+        // Прикраса розмітки з тим самим місцем і назвою — та сама на обох слайдах.
+        if (a.IsDecoration && b.IsDecoration && a.Name == b.Name && a.Frame == b.Frame) return true;
         if (PlainText(a) != PlainText(b)) return false;
         return (a.Fill, b.Fill) switch
         {

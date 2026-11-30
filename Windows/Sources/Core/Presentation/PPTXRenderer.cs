@@ -274,18 +274,43 @@ public static class PPTXRenderer
                 break;
         }
 
+        // Дірки своєї форми (рамка з вікном): усі контури в одному шляху, заливка парно-непарним правилом (як на Mac).
+        if (shape.Holes.Count > 0)
+        {
+            foreach (var hole in shape.Holes)
+            {
+                for (var index = 0; index < hole.Count; index++)
+                {
+                    var point = hole[index];
+                    var x = (float)(rect.Left + point.X * rect.Width);
+                    var y = (float)(rect.Top + point.Y * rect.Height);
+                    if (index == 0) path.MoveTo(x, y); else path.LineTo(x, y);
+                }
+                path.Close();
+            }
+            path.FillType = SKPathFillType.EvenOdd;
+        }
+
         // Тінь під фігурою чи картинкою.
-        var hasContent = overlay != null || shape.Fill is PPTXDocument.Fill.Picture or PPTXDocument.Fill.Solid or PPTXDocument.Fill.GradientCase;
+        var hasContent = overlay != null || shape.Model != null
+                         || shape.Fill is PPTXDocument.Fill.Picture or PPTXDocument.Fill.Solid or PPTXDocument.Fill.GradientCase or PPTXDocument.Fill.Texture;
         if (hasContent)
         {
             canvas.Save();
-            if (shape.Fill is PPTXDocument.Fill.GradientCase) canvas.ClipPath(path, antialias: true);
+            if (shape.Fill is PPTXDocument.Fill.GradientCase or PPTXDocument.Fill.Texture) canvas.ClipPath(path, antialias: true);
             if (shape.Shadow is { } shadow)
             {
                 using var layer = new SKPaint { ImageFilter = ShadowFilter(canvas, shadow, size) };
                 canvas.SaveLayer(layer);
             }
-            if (overlay != null)
+            // 3D-модель: кадр з GLB під камеру слайда (як на Mac); без файла — знімок нижче, як картинка.
+            using var modelImage = overlay == null ? PPTXModel3DRenderer.Image(shape, document, rect) : null;
+            if (modelImage != null)
+            {
+                using var paint = new SKPaint { FilterQuality = SKFilterQuality.High };
+                canvas.DrawBitmap(modelImage, rect, paint);
+            }
+            else if (overlay != null)
             {
                 // Кадр ролика замість афіші — розтягнутий на рамку фігури.
                 using var paint = new SKPaint { FilterQuality = SKFilterQuality.Medium, Color = ImageTint };
@@ -297,6 +322,9 @@ public static class PPTXRenderer
                 {
                     case PPTXDocument.Fill.Picture picture:
                         DrawPicture(picture.Part, shape.Crop, rect, document, canvas);
+                        break;
+                    case PPTXDocument.Fill.Texture texture:
+                        DrawTexture(texture.Part, texture.TileScale, texture.Duotone, rect, document, canvas);
                         break;
                     case PPTXDocument.Fill.Solid solid:
                         using (var paint = new SKPaint { Color = Color(solid.Color), IsAntialias = true, Style = SKPaintStyle.Fill })

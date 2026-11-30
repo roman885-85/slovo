@@ -219,6 +219,14 @@ public enum PPTXRenderer {
                 if index == 0 { polygon.move(to: place) } else { polygon.addLine(to: place) }
             }
             if shape.closed { polygon.closeSubpath() }
+            // Дірки — окремі замкнені контури в тому самому шляху (заливаються парно-непарним правилом).
+            for hole in shape.holes {
+                for (index, point) in hole.enumerated() {
+                    let place = CGPoint(x: rect.minX + point.x * rect.width, y: rect.minY + point.y * rect.height)
+                    if index == 0 { polygon.move(to: place) } else { polygon.addLine(to: place) }
+                }
+                polygon.closeSubpath()
+            }
             path = polygon
         case .rectangle:
             path = CGPath(rect: rect, transform: nil)
@@ -232,7 +240,10 @@ public enum PPTXRenderer {
                                              height: -shadow.offset.height * size.height),
                               blur: shadow.blur * size.height, color: shadow.color)
         }
-        if let overlay {
+        if shape.model != nil, let model3D = PPTXModel3DRenderer.image(of: shape, document: document, rect: rect) {
+            // 3D-модель: рахуємо з GLB під камеру слайда; без файла малюється знімок (нижче, як картинка).
+            drawUpright(model3D, in: rect, context: context)
+        } else if let overlay {
             // Кадр ролика замість афіші — розтягнутий на рамку фігури.
             context.saveGState()
             context.translateBy(x: 0, y: rect.midY * 2)
@@ -241,16 +252,24 @@ public enum PPTXRenderer {
             context.restoreGState()
         } else if case .picture(let part) = shape.fill {
             draw(picture: part, crop: shape.crop, in: rect, document: document, context: context)
+        } else if case .texture(let part, let tileScale, let duotone) = shape.fill {
+            // Картинка з дуотоном (фон розмітки «Титульний слайд») — раніше фігура з такою
+            // заливкою взагалі не малювалася: гілки для текстури тут не було.
+            context.saveGState()
+            context.addPath(path)
+            context.clip(using: shape.holes.isEmpty ? .winding : .evenOdd)
+            draw(texture: part, tileScale: tileScale, duotone: duotone, in: rect, document: document, context: context)
+            context.restoreGState()
         } else if case .solid(let color) = shape.fill {
             context.saveGState()
             context.addPath(path)
             context.setFillColor(color)
-            context.fillPath()
+            context.fillPath(using: shape.holes.isEmpty ? .winding : .evenOdd)
             context.restoreGState()
         } else if case .gradient(let gradient) = shape.fill {
             context.saveGState()
             context.addPath(path)
-            context.clip()
+            context.clip(using: shape.holes.isEmpty ? .winding : .evenOdd)
             draw(gradient: gradient, in: rect, context: context)
             context.restoreGState()
         }
@@ -391,16 +410,13 @@ public enum PPTXRenderer {
     /// трохи ширша за слайд.
     private static func draw(texture part: String, tileScale: Double?, duotone: PPTXDocument.Duotone?,
                              in rect: CGRect, document: PPTXDocument, context: CGContext) {
-        guard var image = document.image(part: part) else { return }
+        let image: CGImage
         if let duotone {
-            let filter = CIFilter(name: "CIFalseColor")
-            filter?.setValue(CIImage(cgImage: image), forKey: kCIInputImageKey)
-            filter?.setValue(CIColor(cgColor: duotone.dark), forKey: "inputColor0")
-            filter?.setValue(CIColor(cgColor: duotone.light), forKey: "inputColor1")
-            if let output = filter?.outputImage,
-               let toned = duotoneContext.createCGImage(output, from: CGRect(x: 0, y: 0, width: image.width, height: image.height)) {
-                image = toned
-            }
+            guard let toned = document.tonedImage(part: part, duotone: duotone) else { return }
+            image = toned
+        } else {
+            guard let plain = document.image(part: part) else { return }
+            image = plain
         }
         context.saveGState()
         context.clip(to: rect)
