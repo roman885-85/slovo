@@ -197,6 +197,7 @@ func runPresentationBench(args: [String]) -> Int32 {
         let morph = PPTXMorphPlan(from: previous, to: slide, in: document, size: size)
         let buildMs = Date().timeIntervalSince(built) * 1000
         _ = morph.frame(progress: 0.01) // перший кадр — завантаження картинок у відеокарту
+        print(String(format: "  пари щокадру займають %.0f %% слайда (сума областей)", morph.liveCoverage * 100))
         measure(String(format: "morph: план на відеокарті (готується %.0f мс; картинок %d, щокадру пар %d)",
                        buildMs, morph.spritePieces, morph.livePairs), 20) { _ = morph.frame(progress: 0.5) }
         PPTXFrameAssembler.useGPU = false

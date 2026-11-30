@@ -609,8 +609,32 @@ public sealed class PPTXMorphPlan : IDisposable
             move = move.PreConcat(SKMatrix.CreateTranslation(-source.MidX, -source.MidY));
             result.Add(new PPTXFrameOp(sprite.Image, sprite.Bounds, move, alpha));
         }
+        // Пари, що малюються щокадру, ідуть підряд — одним шматком кадра на їхню спільну область. Окремий шматок
+        // на весь слайд щокадру коштував дорого: 24 таких шматки на слайді 6 — 96 мс на кадр, а ціле перетікання — 52 мс
+        // (заміри 30.11, слайд 6, `--section presentation-bench`).
+        var run = new List<(SKRect Region, List<PPTXRenderer.Layer> Layers)>();
+        void FlushRun()
+        {
+            if (run.Count == 0) return;
+            var box = run[0].Region;
+            for (var index = 1; index < run.Count; index++) box = SKRect.Union(box, run[index].Region);
+            var canvasSize = Size;
+            if (PPTXCompositor.CpuPiece(box, canvasSize, canvas =>
+                {
+                    foreach (var item in run)
+                        foreach (var layer in item.Layers) PPTXRenderer.DrawLayer(layer, document, canvas, canvasSize, null);
+                }) is { } op)
+                result.Add(op);
+            run.Clear();
+        }
         foreach (var piece in pieces)
         {
+            if (piece is LivePair live)
+            {
+                run.Add((live.Region, PPTXTransitionRenderer.MorphLayers(live.Old, live.New, live.Same, t)));
+                continue;
+            }
+            FlushRun();
             switch (piece)
             {
                 case FadeOut fade:
@@ -643,19 +667,9 @@ public sealed class PPTXMorphPlan : IDisposable
                     }
                     break;
                 }
-                case LivePair live:
-                {
-                    var layers = PPTXTransitionRenderer.MorphLayers(live.Old, live.New, live.Same, t);
-                    var canvasSize = Size;
-                    if (PPTXCompositor.CpuPiece(live.Region, canvasSize, canvas =>
-                        {
-                            foreach (var layer in layers) PPTXRenderer.DrawLayer(layer, document, canvas, canvasSize, null);
-                        }) is { } op)
-                        result.Add(op);
-                    break;
-                }
             }
         }
+        FlushRun();
         return result;
     }
 

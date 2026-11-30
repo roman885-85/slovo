@@ -324,6 +324,14 @@ public final class PPTXMorphPlan {
     /// Скільки пар малюється щокадру — для перевірки.
     public var livePairs: Int { pieces.filter { if case .live = $0 { return true } else { return false } }.count }
     public var spritePieces: Int { pieces.count - livePairs }
+    /// Скільки площі слайда займають пари, що малюються щокадру (сума їхніх областей, частка від слайда).
+    public var liveCoverage: Double {
+        let area = pieces.reduce(0.0) { sum, piece in
+            if case .live(_, _, _, let region) = piece { return sum + region.width * region.height }
+            return sum
+        }
+        return area / Double(max(1, size.width * size.height))
+    }
 
     public init(from old: PPTXDocument.Slide, to new: PPTXDocument.Slide, in document: PPTXDocument, size: CGSize,
                 oldState: PPTXPlaybackState? = nil, newState: PPTXPlaybackState? = nil) {
@@ -440,7 +448,29 @@ public final class PPTXMorphPlan {
             move = move.translatedBy(x: -source.midX, y: -source.midY)
             result.append(PPTXFrameOp(image: sprite.image, bounds: sprite.bounds, transform: move, alpha: alpha))
         }
+        // Пари, що малюються щокадру, ідуть підряд — одним шматком кадра на їхню спільну область. Окремий шматок
+        // на весь слайд щокадру завантажувався у відеокарту: 24 таких шматки — 250 мс на кадр, а ціле перетікання — 33 мс.
+        var run: [(region: CGRect, layers: [PPTXRenderer.Layer])] = []
+        func flushRun() {
+            guard let first = run.first else { return }
+            let box = run.dropFirst().reduce(first.region) { $0.union($1.region) }
+            let canvas = self.size, document = self.document
+            let items = run
+            if let op = PPTXCompositor.cpuPiece(region: box, size: canvas, draw: { context in
+                for item in items {
+                    for layer in item.layers {
+                        PPTXRenderer.drawLayer(layer, document: document, context: context, size: canvas, overlays: [:])
+                    }
+                }
+            }) { result.append(op) }
+            run.removeAll()
+        }
         for piece in pieces {
+            if case .live(let old, let new, let same, let region) = piece {
+                run.append((region: region, layers: PPTXTransitionRenderer.morphLayers(old, new, same: same, t: t)))
+                continue
+            }
+            flushRun()
             switch piece {
             case .fadeOut(let sprite):
                 result.append(PPTXFrameOp(image: sprite.image, bounds: sprite.bounds, alpha: 1 - t))
@@ -461,16 +491,11 @@ public final class PPTXMorphPlan {
                     carry(old, from: from, to: place, rotation: rotation, alpha: 1 - t)
                     carry(new, from: to, to: place, rotation: rotation, alpha: t)
                 }
-            case .live(let old, let new, let same, let region):
-                let layers = PPTXTransitionRenderer.morphLayers(old, new, same: same, t: t)
-                let canvas = self.size, document = self.document
-                if let op = PPTXCompositor.cpuPiece(region: region, size: canvas, draw: { context in
-                    for layer in layers {
-                        PPTXRenderer.drawLayer(layer, document: document, context: context, size: canvas, overlays: [:])
-                    }
-                }) { result.append(op) }
+            case .live:
+                break
             }
         }
+        flushRun()
         return result
     }
 }
