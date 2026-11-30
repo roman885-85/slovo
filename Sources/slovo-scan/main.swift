@@ -5,6 +5,8 @@ import SlovoCore
 // глав с тем, что модуль сам о себе объявил в ChapterQty.
 
 let arguments = CommandLine.arguments
+
+
 guard arguments.count > 1 else {
     print("использование: slovo-scan <папка Modules> [--full] [--show <модуль>]")
     exit(2)

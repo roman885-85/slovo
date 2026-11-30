@@ -175,7 +175,8 @@ public static class PPTXRenderer
         SKBitmap? overlay = null;
         if (shape.IsVideo && overlays != null) overlays.TryGetValue(shape.Id, out overlay);
         DrawShape(shape, rect, document, canvas, size, overlay);
-        DrawParagraphs(shape.Paragraphs, rect, canvas, size, shape.Anchor, shape.FontScale, shape.Autofit, shape.TextShadow, state.Paragraphs, shape.Insets);
+        DrawParagraphs(shape.Paragraphs, rect, canvas, size, shape.Anchor, shape.FontScale, shape.Autofit, shape.TextShadow, state.Paragraphs, shape.Insets,
+                       slidePoints: document.CanvasSize.Height / 12700);
         canvas.Restore();
 
         if (needsLayer) canvas.Restore();
@@ -548,10 +549,10 @@ public static class PPTXRenderer
     private static void DrawParagraphs(List<PPTXDocument.Paragraph> paragraphs, SKRect rect, SKCanvas canvas, SizeD size,
                                        string anchor, double fontScale, string autofit = "none", PPTXDocument.Shadow? shadow = null,
                                        Dictionary<int, PPTXShapeState.ParagraphState>? states = null,
-                                       double[]? insets = null)
+                                       double[]? insets = null, double slidePoints = 540)
     {
         if (paragraphs.Count == 0) return;
-        var text = Attributed(paragraphs, size.Height, fontScale, states);
+        var text = Attributed(paragraphs, size.Height, fontScale, states, slidePoints);
         TextLayout? layout = null;
         try
         {
@@ -592,7 +593,7 @@ public static class PPTXRenderer
                 guardCount += 1;
                 layout.Dispose();
                 foreach (var paragraph in text) paragraph.Dispose();
-                text = Attributed(paragraphs, size.Height, scale, states);
+                text = Attributed(paragraphs, size.Height, scale, states, slidePoints);
                 layout = TextLayout.Make(text, padded.Width);
             }
 
@@ -632,6 +633,8 @@ public static class PPTXRenderer
         public float FirstLineHeadIndent;
         public List<float> TabStops = new();
         public float DefaultTab;
+        /// Стала висота кожного рядка абзацу (0 — за метриками шрифту), як `minimum/maximumLineHeight` у CoreText.
+        public float LineHeight;
         public readonly List<StyledRun> Runs = new();
         /// Абзац без жодного знака: рядок тримає лише кінець абзацу (шрифт
         /// за умовчанням), як у CoreText.
@@ -646,12 +649,13 @@ public static class PPTXRenderer
     private sealed record StyledRun(string Text, SKPaint Paint, bool Underline);
 
     private static List<StyledParagraph> Attributed(List<PPTXDocument.Paragraph> paragraphs, double canvasHeight, double scale = 1,
-                                                    Dictionary<int, PPTXShapeState.ParagraphState>? states = null)
+                                                    Dictionary<int, PPTXShapeState.ParagraphState>? states = null,
+                                                    double slidePoints = 540)
     {
-        // Кегль записано в пунктах для слайда його власного розміру. Полотно
-        // буває будь-яким, тому переводимо через висоту: слайд PowerPoint —
-        // це 7,5 дюйма, тобто 540 пунктів.
-        var pointsPerCanvas = canvasHeight / 540;
+        // Кегль записано в справжніх пунктах (1 пт = 12 700 EMU), тож переводимо
+        // через висоту слайда в пунктах: 7,5 дюйма — 540 пт, 11,25 дюйма — 810 пт.
+        // Раніше тут була стала 540, і на високих слайдах текст виходив у 1,5 раза більшим (як на Mac).
+        var pointsPerCanvas = canvasHeight / slidePoints;
         var result = new List<StyledParagraph>();
         for (var paragraphIndex = 0; paragraphIndex < paragraphs.Count; paragraphIndex++)
         {
@@ -661,6 +665,11 @@ public static class PPTXRenderer
                 ? (paragraphState.Visible ? paragraphState.Opacity : 0) : 1;
             SlideStyle.RGBA Tint(SlideStyle.RGBA color) => factor >= 0.999 ? color : color with { Alpha = color.Alpha * factor };
             var style = new StyledParagraph { Alignment = paragraph.Alignment };
+            // Висота рядка, як у PowerPoint: одинарний інтервал — 1,2 кегля, помножений на інтервал абзацу (як на Mac,
+            // ef459f7). Метрики шрифту не беремо: у Anton вони дають 1,5 кегля, і багаторядкові заголовки наповзали б
+            // одне на одне. Кегль — найбільший у абзаці (рядок висотою з більшою літерою); порожній абзац — 18 пт.
+            var tallest = paragraph.Runs.Count > 0 ? paragraph.Runs.Max(run => run.Size) : 18;
+            style.LineHeight = (float)(tallest * pointsPerCanvas * scale * 1.2 * paragraph.LineSpacing);
             // Відступи з `marL`/`indent`; коли їх нема — за рівнем списку.
             var head = paragraph.MarginLeft * pointsPerCanvas;
             var first = (paragraph.MarginLeft + paragraph.FirstIndent) * pointsPerCanvas;
@@ -740,28 +749,23 @@ public static class PPTXRenderer
     }
 
     private static readonly object FontLock = new();
-    private static readonly Dictionary<(string, bool, bool), SKTypeface> Fonts = new();
+    private static readonly Dictionary<(bool, bool), SKTypeface> SystemFonts = new();
 
-    /// Шрифту презентації може не бути в системі — тоді беремо системний
-    /// того самого накреслення. Підставити «що-небудь» мовчки не можна: літери
-    /// розповзуться, і текст не влізе в рамку.
+    /// Шрифт абзацу: вбудований у презентацію або установлений (EmbeddedFonts; там і пам'ять вибору — вона
+    /// скидається, коли відкрито презентацію з новими шрифтами). Лише якщо нічого немає — системний того самого
+    /// накреслення: він може бути ширшим, і рядки переноситимуться інакше (як на Mac).
     private static SKTypeface Font(string? name, bool bold, bool italic)
     {
-        var key = (name ?? "", bold, italic);
+        if (!string.IsNullOrEmpty(name) && EmbeddedFonts.Resolve(name, bold, italic) is { } found) return found;
         lock (FontLock)
         {
-            if (Fonts.TryGetValue(key, out var ready)) return ready;
+            if (SystemFonts.TryGetValue((bold, italic), out var ready)) return ready;
             var style = new SKFontStyle(bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal, SKFontStyleWidth.Normal,
                                         italic ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright);
-            SKTypeface? face = null;
-            if (!string.IsNullOrEmpty(name)) face = SKTypeface.FromFamilyName(name, style);
-            if (face == null || string.IsNullOrEmpty(name))
-            {
-                // Системний шрифт інтерфейсу (на Mac — CTFontCreateUIFontForLanguage).
-                var system = OperatingSystem.IsWindows() ? "Segoe UI" : OperatingSystem.IsMacOS() ? ".AppleSystemUIFont" : null;
-                face = (system != null ? SKTypeface.FromFamilyName(system, style) : null) ?? SKTypeface.FromFamilyName(null, style) ?? SKTypeface.Default;
-            }
-            Fonts[key] = face;
+            // Системний шрифт інтерфейсу (на Mac — CTFontCreateUIFontForLanguage).
+            var system = OperatingSystem.IsWindows() ? "Segoe UI" : OperatingSystem.IsMacOS() ? ".AppleSystemUIFont" : null;
+            var face = (system != null ? SKTypeface.FromFamilyName(system, style) : null) ?? SKTypeface.FromFamilyName(null, style) ?? SKTypeface.Default;
+            SystemFonts[(bold, italic)] = face;
             return face;
         }
     }
@@ -853,6 +857,32 @@ public static class PPTXRenderer
 
         /// Один абзац («\n» усередині — теж кінець абзацу, як у CoreText).
         private void LayOut(StyledParagraph paragraph, float width, bool endsWithBreak)
+        {
+            var before = lines.Count;
+            try
+            {
+                LayOutLines(paragraph, width, endsWithBreak);
+            }
+            finally
+            {
+                // Стала висота рядка — як у CoreText із рівними `minimumLineHeight` і `maximumLineHeight`: рядок має
+                // рівно цю висоту, а знаки (висота над і під базовою лінією за шрифтом) стоять посередині, тобто запас
+                // чи нестача ділиться навпіл зверху й знизу (заміряно на Mac: Anton, DM Sans, League Spartan, 90–250 %).
+                if (paragraph.LineHeight > 0)
+                {
+                    for (var index = before; index < lines.Count; index++)
+                    {
+                        var line = lines[index];
+                        var ascent = line.Ascent + (paragraph.LineHeight - line.Ascent - line.Descent) / 2;
+                        line.Ascent = ascent;
+                        line.Descent = paragraph.LineHeight - ascent;
+                        line.Leading = 0;
+                    }
+                }
+            }
+        }
+
+        private void LayOutLines(StyledParagraph paragraph, float width, bool endsWithBreak)
         {
             if (paragraph.IsEmpty)
             {

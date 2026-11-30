@@ -11,6 +11,9 @@ import SlovoCore
 /// на другой. Утилита пишет каждый слайд картинкой в папку — их и смотрят.
 ///
 ///     slovo-scan <Modules> --pptx <файл> [<куда класть>]
+///
+/// З `SLOVO_PPTX_SHAPES=1` друкує ще кожну фігуру слайда: номер, рамку, поворот, предків і текст — так видно,
+/// звідки на слайді взявся зайвий напис.
 func runPresentationCheck(args: [String]) -> Int32 {
     guard let at = args.firstIndex(of: "--pptx"), args.count > at + 1 else {
         print("использование: … --pptx <файл.pptx> [папка для картинок]")
@@ -58,6 +61,15 @@ func runPresentationCheck(args: [String]) -> Int32 {
         print("  \(index + 1): фигур \(slide.shapes.count), картинок \(pictures.count), "
               + "фон \(background); текст: "
               + (texts.isEmpty ? "—" : "«" + texts.joined(separator: " ").prefix(70) + "»"))
+        if ProcessInfo.processInfo.environment["SLOVO_PPTX_SHAPES"] != nil {
+            for (n, shape) in slide.shapes.enumerated() {
+                let text = shape.paragraphs.flatMap(\.runs).map(\.text).joined(separator: "|")
+                let f = shape.frame
+                print(String(format: "     #%d id %d x %.3f y %.3f w %.3f h %.3f rot %.1f auto %@ anc %@ «%@»",
+                             n, shape.id, f.minX, f.minY, f.width, f.height, shape.rotation, shape.autofit,
+                             shape.ancestry.map(String.init).joined(separator: ","), String(text.prefix(40))))
+            }
+        }
 
         guard let image = PPTXRenderer.image(of: slide, in: document,
                                              size: CGSize(width: width, height: height)) else {

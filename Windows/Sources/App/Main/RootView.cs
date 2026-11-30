@@ -32,7 +32,14 @@ public sealed class SlotBox : Panel
         foreach (var child in Children) if (!ReferenceEquals(child, view)) child.IsVisible = false;
         ContentView = view;
         if (view == null) return;
-        if (!Children.Contains(view)) Children.Add(view);
+        if (!Children.Contains(view))
+        {
+            // Робочі області показу спільні на режим (`ShowWorkspace.For`): той самий вид міг лишитися в комірці
+            // іншого вікна (стенд самоперевірки відкриває головне вікно не раз). Avalonia не дає двох батьків —
+            // InvalidOperationException «already has a visual parent», — тож забираємо вид звідти.
+            if (view.Parent is Panel other && !ReferenceEquals(other, this)) other.Children.Remove(view);
+            Children.Add(view);
+        }
         view.IsVisible = true;
     }
 }

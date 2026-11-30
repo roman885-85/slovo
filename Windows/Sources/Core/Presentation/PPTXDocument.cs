@@ -225,6 +225,8 @@ public sealed partial class PPTXDocument
         public string? BulletFont;
         public SlideStyle.RGBA? BulletColor;
         public double? BulletSize;
+        /// Міжрядковий інтервал абзацу (`lnSpc/spcPct`), частка: 1,0 — одинарний, 1,1 — 110 %.
+        public double LineSpacing = 1;
     }
 
     public sealed record Run(string Text, double Size, bool IsBold, bool IsItalic, bool IsUnderlined,
@@ -292,6 +294,7 @@ public sealed partial class PPTXDocument
         CanvasSize = new SizeD(width, height);
 
         var relations = Relations("ppt/presentation.xml", archive);
+        RegisterEmbeddedFonts(presentation, relations);
         var parts = new List<string>();
         foreach (var element in All(presentation, "//*[local-name()='sldId']"))
         {
@@ -548,15 +551,27 @@ public sealed partial class PPTXDocument
     /// яких числах записано дітей, а `<a:off>` і `<a:ext>` — куди цю групу
     /// поставлено на слайді. Без перерахунку фігури з групи їдуть за край:
     /// їхні числа стосуються іншої сітки.
+    ///
+    /// `Rotation` — поворот групи в радіанах, за годинниковою стрілкою (як у PowerPoint), разом із поворотами груп,
+    /// у яких вона лежить. Група повертається як ціле навколо свого центру: лінія з `rot="-5400000"` стає
+    /// вертикальною, а не лежить поперек слайда (як на Mac).
     internal readonly record struct GroupTransform(double ChildX, double ChildY, double ChildWidth, double ChildHeight,
-                                                  double PlacedX, double PlacedY, double PlacedWidth, double PlacedHeight)
+                                                  double PlacedX, double PlacedY, double PlacedWidth, double PlacedHeight,
+                                                  double Rotation = 0)
     {
         public RectD Apply(RectD box)
         {
             var scaleX = ChildWidth > 0 ? PlacedWidth / ChildWidth : 1;
             var scaleY = ChildHeight > 0 ? PlacedHeight / ChildHeight : 1;
-            return new RectD(PlacedX + (box.X - ChildX) * scaleX, PlacedY + (box.Y - ChildY) * scaleY,
-                             box.Width * scaleX, box.Height * scaleY);
+            var unrotated = new RectD(PlacedX + (box.X - ChildX) * scaleX, PlacedY + (box.Y - ChildY) * scaleY,
+                                      box.Width * scaleX, box.Height * scaleY);
+            if (Rotation == 0) return unrotated;
+            // Y іде вниз, тож додатний кут повертає за годинниковою стрілкою на екрані.
+            double pivotX = PlacedX + PlacedWidth / 2, pivotY = PlacedY + PlacedHeight / 2;
+            double dx = unrotated.X + unrotated.Width / 2 - pivotX, dy = unrotated.Y + unrotated.Height / 2 - pivotY;
+            double cosine = Math.Cos(Rotation), sine = Math.Sin(Rotation);
+            double centreX = pivotX + dx * cosine - dy * sine, centreY = pivotY + dx * sine + dy * cosine;
+            return new RectD(centreX - unrotated.Width / 2, centreY - unrotated.Height / 2, unrotated.Width, unrotated.Height);
         }
     }
 
@@ -588,6 +603,8 @@ public sealed partial class PPTXDocument
                             var moved = group.Apply(emu);
                             shape.Frame = new RectD(moved.X / CanvasSize.Width, moved.Y / CanvasSize.Height,
                                                     moved.Width / CanvasSize.Width, moved.Height / CanvasSize.Height);
+                            // Група повернута — повертається і фігура всередині (градуси, як у її власному `rot`).
+                            shape.Rotation += group.Rotation * 180 / Math.PI;
                         }
                         shape.Id = ShapeID(element);
                         shape.Name = ShapeName(element);
@@ -608,8 +625,11 @@ public sealed partial class PPTXDocument
                         static double Value(XmlElement node, string key) => SwiftText.ParseDouble(Attr(node, key) ?? "") ?? 0;
                         var placed = new RectD(Value(off, "x"), Value(off, "y"), Value(ext, "cx"), Value(ext, "cy"));
                         if (transform is { } outer) placed = outer.Apply(placed);
+                        // Поворот самої групи (`grpSpPr/xfrm@rot`, у 60 000-х градуса) додається до поворотів батьківських.
+                        var own = Value(xfrm, "rot") / 60_000 * Math.PI / 180;
                         inner = new GroupTransform(Value(chOff, "x"), Value(chOff, "y"), Value(chExt, "cx"), Value(chExt, "cy"),
-                                                   placed.X, placed.Y, placed.Width, placed.Height);
+                                                   placed.X, placed.Y, placed.Width, placed.Height,
+                                                   (transform?.Rotation ?? 0) + own);
                     }
                     var inside = groups != null ? new List<int>(groups) : new List<int>();
                     var groupID = ShapeID(element);
@@ -748,6 +768,28 @@ public sealed partial class PPTXDocument
         else if (body != null && Has(body, "spAutoFit")) autofitMode = "shape";
         else autofitMode = "none";
 
+        // Поля тексту з `bodyPr` (lIns, tIns, rIns, bIns), а коли їх нема на слайді — з розмітки чи зразка, далі
+        // за умовчанням PowerPoint: 0,1 дюйма збоку, 0,05 дюйма зверху й знизу (як на Mac, ef459f7). Раніше всім
+        // текстовим фігурам ставилося 0,6 % полотна зверху й знизу, і текст сидів нижче, ніж у PowerPoint.
+        double Inset(string name, double fallback)
+        {
+            if (SwiftText.ParseDouble(Attr(body, name) ?? "") is { } ownInset) return ownInset;
+            if (Placeholder(element) is { } wantedPlace)
+            {
+                foreach (var root in new[] { layout, master })
+                {
+                    if (root == null || PlaceholderElement(wantedPlace, root) is not { } twin) continue;
+                    if (SwiftText.ParseDouble(Attribute(twin, ".//*[local-name()='bodyPr']", name) ?? "") is { } inherited) return inherited;
+                }
+            }
+            return fallback;
+        }
+        var insets = new[]
+        {
+            Inset("lIns", 91440) / CanvasSize.Width, Inset("tIns", 45720) / CanvasSize.Height,
+            Inset("rIns", 91440) / CanvasSize.Width, Inset("bIns", 45720) / CanvasSize.Height,
+        };
+
         // Тінь фігури: своя в `spPr/effectLst`, інакше зі стилю теми.
         Shadow? shadow = null;
         if (properties != null && First(properties, "./*[local-name()='effectLst']") is { } own)
@@ -756,7 +798,7 @@ public sealed partial class PPTXDocument
                  && index >= 1 && index - 1 < themeEffects.Count)
             shadow = themeEffects[index - 1];
 
-        return new Shape
+        var result = new Shape
         {
             Frame = rect,
             Fill = shapeFill,
@@ -775,7 +817,93 @@ public sealed partial class PPTXDocument
             TextShadow = TextShadowOf(element, layout, master),
             IsVideo = element.SelectNodes(".//*[local-name()='videoFile' or local-name()='quickTimeFile']") is { Count: > 0 },
             Media = MediaIn(element, relations, part),
+            Insets = insets,
         };
+        // Власний контур (`custGeom`): трапеції, стрілки, шеврони в експортах Google Slides і Canva (як на Mac, 8f41d9b).
+        // Без нього такі фігури ставали прямокутниками.
+        if (CustomPoints(element) is { } custom)
+        {
+            result.Outline = Outline.Polygon;
+            result.Points = custom.Points;
+            result.Closed = custom.Closed;
+        }
+        return result;
+    }
+
+    /// Вершини першого контуру (`custGeom/pathLst/path`) у частках рамки, і чи замкнений він — рядок у рядок як
+    /// `customPoints` на Mac. Криві Безьє розбиваємо на 8 відрізків, дуги пропускаємо; другий і далі контури не беремо
+    /// (один многокутник не вміє дірок).
+    internal static (List<PointD> Points, bool Closed)? CustomPoints(XmlElement element)
+    {
+        if (First(element, ".//*[local-name()='custGeom']//*[local-name()='path']") is not { } path) return null;
+        var width = SwiftText.ParseDouble(Attr(path, "w") ?? "") ?? 0;
+        var height = SwiftText.ParseDouble(Attr(path, "h") ?? "") ?? 0;
+        if (!(width > 0) || !(height > 0)) return null;
+        List<PointD> PointsOf(XmlElement command)
+        {
+            var found = new List<PointD>();
+            foreach (var pt in command.ChildNodes.OfType<XmlElement>().Where(node => node.LocalName == "pt"))
+            {
+                if (SwiftText.ParseDouble(Attr(pt, "x") ?? "") is { } x && SwiftText.ParseDouble(Attr(pt, "y") ?? "") is { } y)
+                    found.Add(new PointD(x / width, y / height));
+            }
+            return found;
+        }
+        var outline = new List<PointD>();
+        var closed = false;
+        var started = false;
+        foreach (var command in path.ChildNodes.OfType<XmlElement>())
+        {
+            switch (command.LocalName)
+            {
+                case "moveTo":
+                    // Другий контур не малюємо: один многокутник не вміє дірок.
+                    if (started) return outline.Count > 1 ? (outline, closed) : null;
+                    started = true;
+                    outline.AddRange(PointsOf(command));
+                    break;
+                case "lnTo":
+                    outline.AddRange(PointsOf(command));
+                    break;
+                case "cubicBezTo":
+                case "quadBezTo":
+                {
+                    // Опорні точки: 3 для кубічної, 2 для квадратичної. Кінцева точка — остання.
+                    var control = PointsOf(command);
+                    if (outline.Count == 0 || control.Count < 2) break;
+                    var start = outline[^1];
+                    var end = control[^1];
+                    var c1 = control[0];
+                    var c2 = control.Count >= 3 ? control[1] : control[0];
+                    const int steps = 8;
+                    for (var step = 1; step <= steps; step++)
+                    {
+                        var t = (double)step / steps;
+                        var u = 1 - t;
+                        double x, y;
+                        if (control.Count >= 3)
+                        {
+                            x = u * u * u * start.X + 3 * u * u * t * c1.X + 3 * u * t * t * c2.X + t * t * t * end.X;
+                            y = u * u * u * start.Y + 3 * u * u * t * c1.Y + 3 * u * t * t * c2.Y + t * t * t * end.Y;
+                        }
+                        else
+                        {
+                            x = u * u * start.X + 2 * u * t * c1.X + t * t * end.X;
+                            y = u * u * start.Y + 2 * u * t * c1.Y + t * t * end.Y;
+                        }
+                        outline.Add(new PointD(x, y));
+                    }
+                    break;
+                }
+                case "close":
+                    closed = true;
+                    break;
+                default:
+                    // Дуги (`arcTo`) не малюємо — фігуру лишаємо як є.
+                    break;
+            }
+        }
+        return outline.Count > 1 ? (outline, closed) : null;
     }
 
     /// Звук чи ролик, вставлений у фігуру: `a:audioFile`/`a:videoFile` (посилання) і `p14:media` (дані в архіві).
@@ -1009,6 +1137,9 @@ public sealed partial class PPTXDocument
                 "just" => "justify",
                 _ => "left",
             };
+            // Міжрядковий інтервал (`lnSpc/spcPct`, у тисячних відсотка) — теж за ланцюжком (як на Mac, ef459f7).
+            var lineSpacing = chain.Select(item => SwiftText.ParseDouble(Attr(First(item, "./*[local-name()='lnSpc']/*[local-name()='spcPct']"), "val") ?? ""))
+                                   .FirstOrDefault(value => value != null) is { } percent ? percent / 100_000 : 1;
             // Властивості літер за умовчанням (`defRPr`) з того ж ланцюжка.
             // Доти кегль брався лише з самого шматка тексту, а коли його там
             // не було — ставало 18 пунктів. У презентаціях же кегль часто
@@ -1101,6 +1232,7 @@ public sealed partial class PPTXDocument
                 BulletFont = bulletFont,
                 BulletColor = bulletColor,
                 BulletSize = bulletSize,
+                LineSpacing = lineSpacing,
             });
         }
         // Абзаци в кінці без жодного слова нічого не тримають — вони лише
@@ -1165,6 +1297,32 @@ public sealed partial class PPTXDocument
     }
 
     /// Зв'язки частини: `rId7` → куди він веде.
+    /// Шрифти, вбудовані в саму презентацію (`ppt/fonts/*.fntdata`, EOT зі стисненням MTX), — як у PowerPoint і на Mac
+    /// (EmbeddedFonts.swift): кожне накреслення з `embeddedFontLst` розпаковує `EotDecoder`, і шрифт стає доступним
+    /// за ім'ям сімейства (`EmbeddedFonts.Add`). Не розпакувалося — без нього, слайд усе одно покажеться.
+    private void RegisterEmbeddedFonts(XmlDocument presentation, Dictionary<string, string> relations)
+    {
+        foreach (var entry in All(presentation, "//*[local-name()='embeddedFont']"))
+        {
+            if (First(entry, "./*[local-name()='font']") is not { } font || Attr(font, "typeface") is not { Length: > 0 } family) continue;
+            foreach (var holder in entry.ChildNodes.OfType<XmlElement>()
+                         .Where(element => element.LocalName is "regular" or "bold" or "italic" or "boldItalic"))
+            {
+                var id = holder.GetAttributeNode("id", RelationshipNamespace)?.Value;
+                if (id == null || !relations.TryGetValue(id, out var target)) continue;
+                try
+                {
+                    if (archive.Part(Resolve(target, "ppt/presentation.xml")) is { } eot && EotDecoder.ToTtf(eot) is { } ttf)
+                        EmbeddedFonts.Add(family, ttf);
+                }
+                catch (ZipParts.Failure)
+                {
+                    // Пошкоджена частина архіву — без цього шрифту.
+                }
+            }
+        }
+    }
+
     private static Dictionary<string, string> Relations(string part, ZipParts.Reader archive)
     {
         var folder = Folder(part);

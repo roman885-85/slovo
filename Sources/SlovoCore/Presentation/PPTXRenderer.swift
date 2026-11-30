@@ -184,7 +184,8 @@ public enum PPTXRenderer {
              overlay: shape.isVideo ? overlays[shape.id] : nil)
         draw(paragraphs: shape.paragraphs, in: rect, context: context, size: size,
              anchor: shape.anchor, fontScale: shape.fontScale, autofit: shape.autofit,
-             shadow: shape.textShadow, states: state.paragraphs, insets: shape.insets)
+             shadow: shape.textShadow, states: state.paragraphs, insets: shape.insets,
+             slidePoints: document.canvasSize.height / 12700)
         context.restoreGState()
 
         if needsLayer { context.endTransparencyLayer() }
@@ -462,9 +463,11 @@ public enum PPTXRenderer {
                              anchor: String, fontScale: Double, autofit: String = "none",
                              shadow: PPTXDocument.Shadow? = nil,
                              states: [Int: PPTXShapeState.ParagraphState] = [:],
-                             insets: [Double]? = nil) {
+                             insets: [Double]? = nil,
+                             slidePoints: Double = 540) {
         guard !paragraphs.isEmpty else { return }
-        let text = attributed(paragraphs, canvasHeight: size.height, scale: fontScale, states: states)
+        let text = attributed(paragraphs, canvasHeight: size.height, scale: fontScale, states: states,
+                              slidePoints: slidePoints)
         guard text.length > 0 else { return }
 
         // Внутрішні поля напису в PowerPoint за умовчанням 0,1 і 0,05 дюйма;
@@ -498,7 +501,8 @@ public enum PPTXRenderer {
         while shrinks, needed.height > padded.height, scale > 0.3, guard_ < 12 {
             scale -= 0.08
             guard_ += 1
-            shrunk = attributed(paragraphs, canvasHeight: size.height, scale: scale, states: states)
+            shrunk = attributed(paragraphs, canvasHeight: size.height, scale: scale, states: states,
+                                slidePoints: slidePoints)
             line = CTFramesetterCreateWithAttributedString(shrunk)
             needed = CTFramesetterSuggestFrameSizeWithConstraints(
                 line, CFRange(location: 0, length: 0), nil,
@@ -535,11 +539,12 @@ public enum PPTXRenderer {
     private static func attributed(_ paragraphs: [PPTXDocument.Paragraph],
                                    canvasHeight: Double,
                                    scale: Double = 1,
-                                   states: [Int: PPTXShapeState.ParagraphState] = [:]) -> NSAttributedString {
-        // Кегль записано в пунктах для слайда його власного розміру. Полотно
-        // буває будь-яким, тому переводимо через висоту: слайд PowerPoint —
-        // це 7,5 дюйма, тобто 540 пунктів.
-        let pointsPerCanvas = canvasHeight / 540
+                                   states: [Int: PPTXShapeState.ParagraphState] = [:],
+                                   slidePoints: Double = 540) -> NSAttributedString {
+        // Кегль записано в справжніх пунктах (1 пт = 12 700 EMU), тож переводимо
+        // через висоту слайда в пунктах: 7,5 дюйма — 540 пт, 11,25 дюйма — 810 пт.
+        // Раніше тут була стала 540, і на високих слайдах текст виходив у 1,5 раза більшим.
+        let pointsPerCanvas = canvasHeight / slidePoints
         let result = NSMutableAttributedString()
         for (index, paragraph) in paragraphs.enumerated() {
             if index > 0 { result.append(NSAttributedString(string: "\n")) }
@@ -555,6 +560,13 @@ public enum PPTXRenderer {
             default:        style.alignment = .left
             }
             style.lineBreakMode = .byWordWrapping
+            // Висота рядка, як у PowerPoint: одинарний інтервал — 1,2 кегля, помножений на інтервал абзацу.
+            // Метрики шрифту не беремо: у Anton вони дають 1,5 кегля, і багаторядкові заголовки наповзали б
+            // одне на одне. Кегль — найбільший у абзаці (рядок висотою з більшою літерою).
+            let tallest = paragraph.runs.map(\.size).max() ?? 18
+            let lineHeight = tallest * pointsPerCanvas * scale * 1.2 * paragraph.lineSpacing
+            style.minimumLineHeight = lineHeight
+            style.maximumLineHeight = lineHeight
             // Відступи з `marL`/`indent`; коли їх нема — за рівнем списку.
             var head = paragraph.marginLeft * pointsPerCanvas
             var first = (paragraph.marginLeft + paragraph.firstIndent) * pointsPerCanvas
@@ -631,9 +643,8 @@ public enum PPTXRenderer {
     }
 
     private static func font(named name: String?, size: Double, traits: CTFontSymbolicTraits) -> CTFont {
-        // Шрифту презентації може не бути в системі — тоді беремо системний
-        // того самого накреслення. Підставити «що-небудь» мовчки не можна: літери
-        // розповзуться, і текст не влізе в рамку.
+        // Шрифт береться з системи (зокрема вбудований у файл презентації, див. EmbeddedFonts). Якщо його немає —
+        // системний того самого накреслення: він може бути ширшим, тож рядки переноситимуться інакше.
         let base: CTFont
         if let name, !name.isEmpty {
             base = CTFontCreateWithName(name as CFString, size, nil)

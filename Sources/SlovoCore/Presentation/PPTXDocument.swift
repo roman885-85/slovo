@@ -200,6 +200,8 @@ public final class PPTXDocument {
         public var bulletFont: String? = nil
         public var bulletColor: CGColor? = nil
         public var bulletSize: Double? = nil
+        /// Міжрядковий інтервал абзацу (`lnSpc/spcPct`), частка: 1,0 — одинарний, 1,1 — 110 %.
+        public var lineSpacing: Double = 1
     }
 
     public struct Run {
@@ -272,6 +274,9 @@ public final class PPTXDocument {
         }
         slideParts = parts
         guard !parts.isEmpty else { throw Failure(OurWords.t("в презентации нет ни одного слайда")) }
+
+        // Шрифти, вбудовані в саму презентацію, — до розбору слайдів: рендер має бачити їх одразу, як у PowerPoint.
+        EmbeddedFonts.register(in: archive)
 
         theme = Self.readTheme(archive)
         themeFonts = Self.readThemeFonts(archive)
@@ -418,13 +423,13 @@ public final class PPTXDocument {
         if showsMaster {
             for source in [master, layout] {
                 guard let source,
-                      let tree = (try? source.0.nodes(forXPath: ".//*[local-name()='spTree']"))?.first as? XMLElement
+                      let tree = (try? source.0.nodes(inside: ".//*[local-name()='spTree']"))?.first as? XMLElement
                 else { continue }
                 collect(from: tree, into: &shapes, relations: source.1, part: source.2,
                         layout: nil, master: nil, transform: nil, decorationsOnly: true)
             }
         }
-        if let tree = (try? root.nodes(forXPath: ".//*[local-name()='spTree']"))?.first as? XMLElement {
+        if let tree = (try? root.nodes(inside: ".//*[local-name()='spTree']"))?.first as? XMLElement {
             collect(from: tree, into: &shapes, relations: relations, part: part,
                     layout: layout?.0, master: master?.0, transform: nil)
         }
@@ -469,14 +474,26 @@ public final class PPTXDocument {
         let childSize: CGSize
         let placedOrigin: CGPoint
         let placedSize: CGSize
+        /// Поворот групи в радіанах, за годинниковою стрілкою (як у PowerPoint), разом із поворотами груп,
+        /// у яких вона лежить. Група повертається як ціле навколо свого центру: лінія з `rot="-5400000"`
+        /// стає вертикальною, а не лежить поперек слайда.
+        var rotation: Double = 0
 
         func apply(_ box: CGRect) -> CGRect {
             let scaleX = childSize.width > 0 ? placedSize.width / childSize.width : 1
             let scaleY = childSize.height > 0 ? placedSize.height / childSize.height : 1
-            return CGRect(x: placedOrigin.x + (box.minX - childOrigin.x) * scaleX,
-                          y: placedOrigin.y + (box.minY - childOrigin.y) * scaleY,
-                          width: box.width * scaleX,
-                          height: box.height * scaleY)
+            let unrotated = CGRect(x: placedOrigin.x + (box.minX - childOrigin.x) * scaleX,
+                                   y: placedOrigin.y + (box.minY - childOrigin.y) * scaleY,
+                                   width: box.width * scaleX,
+                                   height: box.height * scaleY)
+            guard rotation != 0 else { return unrotated }
+            // Y іде вниз, тож додатний кут повертає за годинниковою стрілкою на екрані.
+            let pivot = CGPoint(x: placedOrigin.x + placedSize.width / 2, y: placedOrigin.y + placedSize.height / 2)
+            let dx = unrotated.midX - pivot.x, dy = unrotated.midY - pivot.y
+            let cosine = cos(rotation), sine = sin(rotation)
+            let centre = CGPoint(x: pivot.x + dx * cosine - dy * sine, y: pivot.y + dx * sine + dy * cosine)
+            return CGRect(x: centre.x - unrotated.width / 2, y: centre.y - unrotated.height / 2,
+                          width: unrotated.width, height: unrotated.height)
         }
     }
 
@@ -509,6 +526,8 @@ public final class PPTXDocument {
                                              y: moved.minY / canvasSize.height,
                                              width: moved.width / canvasSize.width,
                                              height: moved.height / canvasSize.height)
+                        // Група повернута — повертається і фігура всередині (градуси, як у її власному `rot`).
+                        shape.rotation += transform.rotation * 180 / .pi
                     }
                     shape.id = Self.shapeID(of: element)
                     shape.name = Self.shapeName(of: element)
@@ -530,11 +549,14 @@ public final class PPTXDocument {
                     var placed = CGRect(x: value(off, "x"), y: value(off, "y"),
                                         width: value(ext, "cx"), height: value(ext, "cy"))
                     if let transform { placed = transform.apply(placed) }
+                    // Поворот самої групи (`grpSpPr/xfrm@rot`, у 60 000-х градуса) додається до поворотів батьківських.
+                    let own = value(xfrm, "rot") / 60_000 * .pi / 180
                     inner = GroupTransform(
                         childOrigin: CGPoint(x: value(chOff, "x"), y: value(chOff, "y")),
                         childSize: CGSize(width: value(chExt, "cx"), height: value(chExt, "cy")),
                         placedOrigin: placed.origin,
-                        placedSize: placed.size)
+                        placedSize: placed.size,
+                        rotation: (transform?.rotation ?? 0) + own)
                 }
                 var inside = groups
                 let groupID = Self.shapeID(of: element)
@@ -615,7 +637,7 @@ public final class PPTXDocument {
             .first as? XMLElement
 
         var shapeFill = Fill.none
-        if let blip = (try? element.nodes(forXPath: ".//*[local-name()='blipFill']/*[local-name()='blip']"))?
+        if let blip = (try? element.nodes(inside: ".//*[local-name()='blipFill']/*[local-name()='blip']"))?
             .first as? XMLElement,
            let id = Self.embedID(of: blip), let target = relations[id] {
             shapeFill = .picture(Self.resolve(target, from: part))
@@ -647,13 +669,13 @@ public final class PPTXDocument {
         default:                        shape = .rectangle
         }
 
-        let xfrm = (try? element.nodes(forXPath: ".//*[local-name()='xfrm']"))?.first as? XMLElement
+        let xfrm = (try? element.nodes(inside: ".//*[local-name()='xfrm']"))?.first as? XMLElement
         let rotation = Double(xfrm?.attribute(forName: "rot")?.stringValue ?? "0").map { $0 / 60_000 } ?? 0
         let flipH = xfrm?.attribute(forName: "flipH")?.stringValue == "1"
         let flipV = xfrm?.attribute(forName: "flipV")?.stringValue == "1"
 
         var crop = Crop(left: 0, top: 0, right: 0, bottom: 0)
-        if let source = (try? element.nodes(forXPath: ".//*[local-name()='srcRect']"))?
+        if let source = (try? element.nodes(inside: ".//*[local-name()='srcRect']"))?
             .first as? XMLElement {
             func part(_ name: String) -> Double {
                 (Double(source.attribute(forName: name)?.stringValue ?? "") ?? 0) / 100_000
@@ -661,7 +683,7 @@ public final class PPTXDocument {
             crop = Crop(left: part("l"), top: part("t"), right: part("r"), bottom: part("b"))
         }
 
-        let body = (try? element.nodes(forXPath: ".//*[local-name()='bodyPr']"))?.first as? XMLElement
+        let body = (try? element.nodes(inside: ".//*[local-name()='bodyPr']"))?.first as? XMLElement
         // Куди притиснуто текст, заповнювач успадковує: у слайді `bodyPr`
         // здебільшого порожній, а «посередині» сказано в розмітці чи зразку.
         // Без цього заголовок сідав на верх рамки, вище, ніж у PowerPoint.
@@ -701,7 +723,7 @@ public final class PPTXDocument {
             shadow = themeEffects[index - 1]
         }
 
-        let embedsVideo = ((try? element.nodes(forXPath: ".//*[local-name()='videoFile' or local-name()='quickTimeFile']")) ?? []).isEmpty == false
+        let embedsVideo = ((try? element.nodes(inside: ".//*[local-name()='videoFile' or local-name()='quickTimeFile']")) ?? []).isEmpty == false
         var result = Shape(frame: rect, fill: shapeFill,
                      strokeColor: strokeColor, strokeWidth: strokeWidth,
                      outline: shape,
@@ -715,7 +737,92 @@ public final class PPTXDocument {
                      textShadow: textShadow(of: element, layout: layout, master: master))
         result.isVideo = embedsVideo
         result.media = Self.media(in: element, relations: relations, part: part)
+        // Власний контур (`custGeom`): трапеції, стрілки, шеврони в експортах Google Slides і Canva. Без нього такі
+        // фігури ставали прямокутниками.
+        if let custom = Self.customPoints(in: element) {
+            result.outline = .polygon
+            result.points = custom.points
+            result.closed = custom.closed
+        }
+        // Поля тексту з `bodyPr` (lIns, tIns, rIns, bIns), а коли їх нема на слайді — з розмітки чи зразка, далі
+        // за умовчанням PowerPoint: 0,1 дюйма збоку, 0,05 дюйма зверху й знизу. Раніше всім текстовим фігурам
+        // ставилося 0,6 % полотна зверху й знизу, і текст сидів нижче, ніж у PowerPoint.
+        func inset(_ name: String, _ fallback: Double) -> Double {
+            if let value = body?.attribute(forName: name)?.stringValue, let number = Double(value) { return number }
+            if let wanted = Self.placeholder(of: element) {
+                for root in [layout, master] {
+                    guard let root, let twin = Self.placeholderElement(wanted, in: root),
+                          let found = Self.attribute(twin, path: ".//*[local-name()='bodyPr']", name: name),
+                          let number = Double(found) else { continue }
+                    return number
+                }
+            }
+            return fallback
+        }
+        result.insets = [inset("lIns", 91440) / canvasSize.width, inset("tIns", 45720) / canvasSize.height,
+                         inset("rIns", 91440) / canvasSize.width, inset("bIns", 45720) / canvasSize.height]
         return result
+    }
+
+    /// Вершини першого контуру (`custGeom/pathLst/path`) у частках рамки, і чи замкнений він. Криві Безьє
+    /// розбиваємо на відрізки, дуги пропускаємо: для малювання цього досить. Другий і далі контури не беремо.
+    static func customPoints(in element: XMLElement) -> (points: [CGPoint], closed: Bool)? {
+        guard let path = (try? element.nodes(forXPath: ".//*[local-name()='custGeom']//*[local-name()='path']"))?
+            .first as? XMLElement else { return nil }
+        let width = Double(path.attribute(forName: "w")?.stringValue ?? "") ?? 0
+        let height = Double(path.attribute(forName: "h")?.stringValue ?? "") ?? 0
+        guard width > 0, height > 0 else { return nil }
+        let commands = (path.children ?? []).compactMap { $0 as? XMLElement }
+        func points(of command: XMLElement) -> [CGPoint] {
+            (command.children ?? []).compactMap { node -> CGPoint? in
+                guard let pt = node as? XMLElement, pt.local == "pt",
+                      let x = Double(pt.attribute(forName: "x")?.stringValue ?? ""),
+                      let y = Double(pt.attribute(forName: "y")?.stringValue ?? "") else { return nil }
+                return CGPoint(x: x / width, y: y / height)
+            }
+        }
+        var outline: [CGPoint] = []
+        var closed = false
+        var started = false
+        for command in commands {
+            switch command.local {
+            case "moveTo":
+                // Другий контур не малюємо: один полігон не вміє дірок.
+                if started { return outline.count > 1 ? (outline, closed) : nil }
+                started = true
+                outline += points(of: command)
+            case "lnTo":
+                outline += points(of: command)
+            case "cubicBezTo", "quadBezTo":
+                // Опорні точки: 3 для кубічної, 2 для квадратичної. Кінцева точка — останній елемент.
+                let control = points(of: command)
+                guard let start = outline.last, control.count >= 2 else { continue }
+                let end = control[control.count - 1]
+                let c1 = control[0]
+                let c2 = control.count >= 3 ? control[1] : control[0]
+                let steps = 8
+                for step in 1...steps {
+                    let t = Double(step) / Double(steps)
+                    let u = 1 - t
+                    let x: Double, y: Double
+                    if control.count >= 3 {
+                        x = u*u*u*start.x + 3*u*u*t*c1.x + 3*u*t*t*c2.x + t*t*t*end.x
+                        y = u*u*u*start.y + 3*u*u*t*c1.y + 3*u*t*t*c2.y + t*t*t*end.y
+                    } else {
+                        x = u*u*start.x + 2*u*t*c1.x + t*t*end.x
+                        y = u*u*start.y + 2*u*t*c1.y + t*t*end.y
+                    }
+                    outline.append(CGPoint(x: x, y: y))
+                }
+            case "close":
+                closed = true
+            default:
+                // Дуги (`arcTo`) не малюємо: їх немає серед тих, що зустрічаються в експортах; фігуру лишаємо як є.
+                continue
+            }
+        }
+        guard outline.count > 1 else { return nil }
+        return (outline, closed)
     }
 
     /// Звук чи ролик, вставлений у фігуру: `a:audioFile`/`a:videoFile` (посилання) і `p14:media` (дані в архіві).
@@ -779,7 +886,7 @@ public final class PPTXDocument {
         case "body", "subTitle", "obj": styleName = "bodyStyle"
         default: styleName = "otherStyle"
         }
-        if let styles = (try? master.nodes(forXPath: ".//*[local-name()='txStyles']/*[local-name()='\(styleName)']"))?
+        if let styles = (try? master.nodes(inside: ".//*[local-name()='txStyles']/*[local-name()='\(styleName)']"))?
             .first as? XMLElement {
             return Self.firstShadow(under: styles, theme: theme)
         }
@@ -807,7 +914,7 @@ public final class PPTXDocument {
             case "body", "subTitle", "obj": styleName = "bodyStyle"
             default: styleName = "otherStyle"
             }
-            if let styles = (try? master.nodes(forXPath: ".//*[local-name()='txStyles']/*[local-name()='\(styleName)']"))?
+            if let styles = (try? master.nodes(inside: ".//*[local-name()='txStyles']/*[local-name()='\(styleName)']"))?
                 .first as? XMLElement {
                 roots.append(styles)
             }
@@ -845,7 +952,7 @@ public final class PPTXDocument {
     }
 
     private static func firstShadow(under root: XMLElement, theme: [String: CGColor]) -> Shadow? {
-        guard let list = (try? root.nodes(forXPath: ".//*[local-name()='effectLst']"))?.first as? XMLElement
+        guard let list = (try? root.nodes(inside: ".//*[local-name()='effectLst']"))?.first as? XMLElement
         else { return nil }
         return shadow(in: list, theme: theme)
     }
@@ -854,7 +961,7 @@ public final class PPTXDocument {
     private static func placeholderElement(_ wanted: (type: String, index: String),
                                            in root: XMLElement) -> XMLElement? {
         var byType: XMLElement?
-        for node in (try? root.nodes(forXPath: ".//*[local-name()='sp']")) ?? [] {
+        for node in (try? root.nodes(inside: ".//*[local-name()='sp']")) ?? [] {
             guard let shape = node as? XMLElement, let found = placeholder(of: shape) else { continue }
             if !wanted.index.isEmpty, found.index == wanted.index { return shape }
             if byType == nil, found.type == wanted.type { byType = shape }
@@ -878,7 +985,7 @@ public final class PPTXDocument {
         var color = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.5)
         if let base = self.color(of: outer, theme: theme) {
             var alpha = 1.0
-            if let node = (try? outer.nodes(forXPath: ".//*[local-name()='alpha']"))?.first as? XMLElement,
+            if let node = (try? outer.nodes(inside: ".//*[local-name()='alpha']"))?.first as? XMLElement,
                let value = Double(node.attribute(forName: "val")?.stringValue ?? "") {
                 alpha = value / 100_000
             }
@@ -893,7 +1000,7 @@ public final class PPTXDocument {
               let xml = try? archive.text(part),
               let document = try? XMLDocument(xmlString: xml, options: xmlOptions),
               let root = document.rootElement(),
-              let list = (try? root.nodes(forXPath: ".//*[local-name()='effectStyleLst']"))?.first as? XMLElement
+              let list = (try? root.nodes(inside: ".//*[local-name()='effectStyleLst']"))?.first as? XMLElement
         else { return [] }
         return ((try? list.nodes(forXPath: "./*[local-name()='effectStyle']")) ?? []).map { node in
             guard let style = node as? XMLElement,
@@ -921,7 +1028,7 @@ public final class PPTXDocument {
         var inherited = Self.levelStyles(of: element, layout: layout, master: master)
         if let defaultTextStyle { inherited.append(defaultTextStyle) }
         var numbering: [Int: Int] = [:]
-        for node in (try? element.nodes(forXPath: ".//*[local-name()='txBody']/*[local-name()='p']")) ?? [] {
+        for node in (try? element.nodes(inside: ".//*[local-name()='txBody']/*[local-name()='p']")) ?? [] {
             guard let paragraph = node as? XMLElement else { continue }
             let properties = (try? paragraph.nodes(forXPath: "./*[local-name()='pPr']"))?
                 .first as? XMLElement
@@ -950,6 +1057,12 @@ public final class PPTXDocument {
             case "just": alignment = "justify"
             default:     alignment = "left"
             }
+            // Міжрядковий інтервал (`lnSpc/spcPct`, у тисячних відсотка) — теж за ланцюжком.
+            let lineSpacing = chain.lazy.compactMap { item -> Double? in
+                let percent = (try? item.nodes(forXPath: "./*[local-name()='lnSpc']/*[local-name()='spcPct']"))?
+                    .first as? XMLElement
+                return percent?.attribute(forName: "val")?.stringValue.flatMap(Double.init).map { $0 / 100_000 }
+            }.first ?? 1
             // Властивості літер за умовчанням (`defRPr`) з того ж ланцюжка.
             // Доти кегль брався лише з самого шматка тексту, а коли його там
             // не було — ставало 18 пунктів. У презентаціях же кегль часто
@@ -1047,6 +1160,7 @@ public final class PPTXDocument {
             made.bulletFont = bulletFont
             made.bulletColor = bulletColor
             made.bulletSize = bulletSize
+            made.lineSpacing = lineSpacing
             result.append(made)
         }
         // Абзаци в кінці без жодного слова нічого не тримають — вони лише
@@ -1121,13 +1235,13 @@ public final class PPTXDocument {
     }
 
     static func attribute(_ element: XMLElement, path: String, name: String) -> String? {
-        ((try? element.nodes(forXPath: path))?.first as? XMLElement)?
+        ((try? element.nodes(inside: path))?.first as? XMLElement)?
             .attribute(forName: name)?.stringValue
     }
 
     /// Місце фігури: `<a:off>` і `<a:ext>` в EMU.
     static func frame(in element: XMLElement) -> CGRect? {
-        guard let xfrm = (try? element.nodes(forXPath: ".//*[local-name()='xfrm']"))?.first as? XMLElement,
+        guard let xfrm = (try? element.nodes(inside: ".//*[local-name()='xfrm']"))?.first as? XMLElement,
               let off = (try? xfrm.nodes(forXPath: "./*[local-name()='off']"))?.first as? XMLElement,
               let ext = (try? xfrm.nodes(forXPath: "./*[local-name()='ext']"))?.first as? XMLElement,
               let x = Double(off.attribute(forName: "x")?.stringValue ?? ""),
@@ -1139,7 +1253,7 @@ public final class PPTXDocument {
 
     /// Заповнювач: його місце записано не в слайді, а в розмітці або зразку.
     private static func placeholder(of element: XMLElement) -> (type: String, index: String)? {
-        guard let ph = (try? element.nodes(forXPath: ".//*[local-name()='ph']"))?.first as? XMLElement
+        guard let ph = (try? element.nodes(inside: ".//*[local-name()='ph']"))?.first as? XMLElement
         else { return nil }
         return (ph.attribute(forName: "type")?.stringValue ?? "body",
                 ph.attribute(forName: "idx")?.stringValue ?? "")
@@ -1148,7 +1262,7 @@ public final class PPTXDocument {
     private static func placeholderFrame(_ wanted: (type: String, index: String),
                                          in root: XMLElement?) -> CGRect? {
         guard let root else { return nil }
-        for node in (try? root.nodes(forXPath: ".//*[local-name()='sp']")) ?? [] {
+        for node in (try? root.nodes(inside: ".//*[local-name()='sp']")) ?? [] {
             guard let shape = node as? XMLElement, let found = placeholder(of: shape) else { continue }
             let sameIndex = !wanted.index.isEmpty && found.index == wanted.index
             let sameType = found.type == wanted.type
@@ -1250,7 +1364,7 @@ public final class PPTXDocument {
 
     /// Суцільний колір: свій шістнадцятковий або посилання на колір теми.
     static func solidColor(in element: XMLElement, theme: [String: CGColor]) -> CGColor? {
-        guard let solid = (try? element.nodes(forXPath: ".//*[local-name()='solidFill']"))?
+        guard let solid = (try? element.nodes(inside: ".//*[local-name()='solidFill']"))?
                 .first as? XMLElement else { return nil }
         return color(of: solid, theme: theme)
     }
@@ -1412,9 +1526,9 @@ public final class PPTXDocument {
 
     /// Фон частини: слайда, розмітки або зразка.
     private func fill(in root: XMLElement, relations: [String: String], from part: String) -> Fill? {
-        guard let background = (try? root.nodes(forXPath: ".//*[local-name()='bg']"))?
+        guard let background = (try? root.nodes(inside: ".//*[local-name()='bg']"))?
                 .first as? XMLElement else { return nil }
-        if let blip = (try? background.nodes(forXPath: ".//*[local-name()='blip']"))?.first as? XMLElement,
+        if let blip = (try? background.nodes(inside: ".//*[local-name()='blip']"))?.first as? XMLElement,
            let id = Self.embedID(of: blip), let target = relations[id] {
             return .picture(Self.resolve(target, from: part))
         }
@@ -1456,7 +1570,7 @@ public final class PPTXDocument {
                         return .texture(part: Self.resolve(target, from: themePart), tileScale: tileScale, duotone: duotone)
                     }
                 case "gradFill":
-                    let stops = ((try? style.nodes(forXPath: ".//*[local-name()='gs']")) ?? [])
+                    let stops = ((try? style.nodes(inside: ".//*[local-name()='gs']")) ?? [])
                         .compactMap { $0 as? XMLElement }
                         .compactMap { Self.color(of: $0, theme: theme, phClr: solid) }
                     if let first = stops.first, let last = stops.last,

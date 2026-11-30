@@ -930,3 +930,25 @@ extension XMLElement {
 
     var text: String { (stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
 }
+
+extension XMLNode {
+    /// `nodes(forXPath:)` для запитів «десь усередині» (`.//…`) — але справді лише всередині цього вузла.
+    ///
+    /// XPath у Foundation на осі нащадків не зупиняється на вузлі, якщо той останній серед своїх сусідів, і йде
+    /// далі документом. Остання клітинка таблиці брала так абзац заголовка, що стоїть на слайді після таблиці, —
+    /// і в п'ятому стовпці з'являвся вертикальний дубль «TAB / LE / SMA…»; так само фігура, остання в групі, без
+    /// тексту, картинки чи рамки, брала їх у наступної фігури. Відсіюємо все, що не лежить у цьому вузлі.
+    func nodes(inside query: String) throws -> [XMLNode] {
+        try nodes(forXPath: query).filter { $0.lies(in: self) }
+    }
+
+    /// Чи лежить вузол усередині `root` (сам `root` — ні).
+    func lies(in root: XMLNode) -> Bool {
+        var node = parent
+        while let current = node {
+            if current === root { return true }
+            node = current.parent
+        }
+        return false
+    }
+}

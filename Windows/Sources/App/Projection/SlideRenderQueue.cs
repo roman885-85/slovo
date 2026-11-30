@@ -63,7 +63,10 @@ public sealed class SlideRenderQueue
                 if (surface != null)
                 {
                     surface.Canvas.Clear(job.Opaque ? SKColors.Black : SKColors.Transparent);
-                    job.Draw(surface.Canvas, job.Width, job.Height);
+                    // Поки малюємо, сховище не звільняє кадрів, що могли бути взяті для цього малювання.
+                    var reading = SlideImageStore.Shared.BeginRead();
+                    try { job.Draw(surface.Canvas, job.Width, job.Height); }
+                    finally { SlideImageStore.Shared.EndRead(reading); }
                     image = surface.Snapshot();
                 }
             }
@@ -112,14 +115,38 @@ public sealed class SlideImageStore
     readonly Dictionary<string, SKImage> _frames = new();
     readonly Queue<(SKImage Image, long At)> _retiredFrames = new();
 
-    /// Покласти новий кадр під ключ, колишній — у відставку (звільниться за кілька сотень мілісекунд).
+    /// Малювання в черзі, що зараз ідуть, — їхні початки (див. `BeginRead`).
+    readonly List<long> _reads = new();
+
+    /// Почати малювання, яке бере кадри зі сховища. Кадр, що пішов у відставку вже після цього початку, міг бути
+    /// взятий цим малюванням, тож до `EndRead` він не звільняється — хоч би як довго малювання стояло (ВМ під
+    /// навантаженням: потік черги може не отримати процесор і пів секунди).
+    public long BeginRead()
+    {
+        lock (_lock)
+        {
+            var at = Environment.TickCount64;
+            _reads.Add(at);
+            return at;
+        }
+    }
+
+    public void EndRead(long started)
+    {
+        lock (_lock) _reads.Remove(started);
+    }
+
+    /// Покласти новий кадр під ключ, колишній — у відставку (звільниться за кілька сотень мілісекунд, але не
+    /// раніше, ніж скінчаться малювання, що могли його взяти).
     public void ReplaceFrame(string key, SKImage image)
     {
         lock (_lock)
         {
             if (_frames.TryGetValue(key, out var old) && !ReferenceEquals(old, image)) _retiredFrames.Enqueue((old, Environment.TickCount64));
             _frames[key] = image;
-            while (_retiredFrames.Count > 0 && Environment.TickCount64 - _retiredFrames.Peek().At > 400)
+            var oldestRead = _reads.Count > 0 ? _reads.Min() : long.MaxValue;
+            while (_retiredFrames.Count > 0 && Environment.TickCount64 - _retiredFrames.Peek().At > 400
+                   && _retiredFrames.Peek().At < oldestRead)
             {
                 var gone = _retiredFrames.Dequeue().Image;
                 if (!ReferenceEquals(gone, image)) gone.Dispose();

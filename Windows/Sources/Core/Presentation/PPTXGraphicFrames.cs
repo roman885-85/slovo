@@ -62,9 +62,9 @@ internal sealed class GraphicBuilder
     }
 
     public SizeD Canvas => Document.CanvasSize;
-    /// EMU в «пункті Слова»: текст малюється в `висота полотна / 540` пікселів на пункт, і розкладка діаграми
+    /// EMU в одному справжньому пункті (1 пт = 12 700 EMU) — як і в тексту (PPTXRenderer). Розкладка діаграми
     /// рахується в тих самих одиницях, щоб підписи влізали в місця, залишені для них.
-    public double Pt => Document.CanvasSize.Height / 540;
+    public double Pt => 12_700;
 
     /// Рамка в частках полотна; `local` — EMU від лівого верхнього кута кадра.
     public RectD Fraction(RectD local)

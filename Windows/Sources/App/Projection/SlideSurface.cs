@@ -30,6 +30,12 @@ public sealed class SlideSurface : Control
     /// Кадри, які вже не показуються, звільняються не одразу: їх ще може
     /// домальовувати потік відображення.
     readonly Queue<(SKImage Image, long At)> _retired = new();
+    /// Кадри останньої відданої відображенню операції малювання (`Render`). Відображення (композитор Avalonia)
+    /// може малювати її ще й ще, доки головний потік не дасть нової, — наприклад, коли сховане вікно залу знову
+    /// з'являється. Такі кадри не звільняються, хоч би скільки вони були у відставці: інакше відображення малює
+    /// звільнену картинку, і програма падає з 0xC0000005 (ВМ Windows 11, 30.11, `sk_image_get_width` у
+    /// `Operation.Render`).
+    SKImage? _drawnNew, _drawnOld;
 
     public SlideSurface() { ClipToBounds = true; }
 
@@ -148,10 +154,15 @@ public sealed class SlideSurface : Control
         _retired.Enqueue((image, System.Diagnostics.Stopwatch.GetTimestamp()));
         // Звільняємо те, що пішло з екрана понад три чверті секунди тому: кадри анімації слайда міняються
         // тридцять разів на секунду, і по дві секунди кожного (по 8 МБ на кадр) — це півгігабайта пам'яті.
-        while (_retired.Count > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_retired.Peek().At).TotalSeconds > 0.75)
+        var count = _retired.Count;
+        while (count-- > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_retired.Peek().At).TotalSeconds > 0.75)
         {
             var old = _retired.Dequeue().Image;
-            if (!ReferenceEquals(old, _current) && !ReferenceEquals(old, _previous)) old.Dispose();
+            if (ReferenceEquals(old, _current) || ReferenceEquals(old, _previous)) continue;
+            // Ще в останній операції малювання — у відставку знову, звільниться пізніше.
+            if (ReferenceEquals(old, _drawnNew) || ReferenceEquals(old, _drawnOld))
+                _retired.Enqueue((old, System.Diagnostics.Stopwatch.GetTimestamp()));
+            else old.Dispose();
         }
     }
 
@@ -187,7 +198,9 @@ public sealed class SlideSurface : Control
         var p = _animating ? Progress : 1;
         var alpha = VideoAlpha;
         var video = alpha > 0 ? _video?.Latest : null;
-        context.Custom(new Operation(new Rect(Bounds.Size), _current, _animating ? _previous : null, p, _kind, _easing, FitsAspect, _mark, _markLook)
+        _drawnNew = _current;
+        _drawnOld = _animating ? _previous : null;
+        context.Custom(new Operation(new Rect(Bounds.Size), _drawnNew, _drawnOld, p, _kind, _easing, FitsAspect, _mark, _markLook)
             { Video = video, VideoAlpha = (float)alpha });
     }
 
@@ -265,7 +278,7 @@ public sealed class SlideSurface : Control
             var w = (float)Bounds.Width; var h = (float)Bounds.Height;
             var whole = new SKRect(0, 0, w, h);
             using (var black = new SKPaint { Color = SKColors.Black }) c.DrawRect(whole, black);
-            if (_fit && (_new ?? _old) is { Width: > 0, Height: > 0 } frame)
+            if (_fit && (Alive(_new) ? _new : Alive(_old) ? _old : null) is { Width: > 0, Height: > 0 } frame)
             {
                 // Сторони кадру залу; поля по краях лишаються чорними.
                 var aspect = (float)frame.Width / frame.Height;
@@ -374,9 +387,12 @@ public sealed class SlideSurface : Control
             Draw(c, _new, whole, Math.Clamp(p, 0, 1), enter, blur ? 18 * (1 - lin) : 0);
         }
 
+        /// Картинка ще жива: звільнена має порожній дескриптор, і малювати її — падіння в рідному коді Skia.
+        static bool Alive([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] SKImage? image) => image != null && image.Handle != IntPtr.Zero;
+
         static void Draw(SKCanvas c, SKImage? image, SKRect whole, float alpha, SKMatrix transform, float blur = 0)
         {
-            if (image == null || alpha <= 0.001f) return;
+            if (!Alive(image) || alpha <= 0.001f) return;
             c.Save();
             c.Concat(ref transform);
             using var paint = new SKPaint { Color = SKColors.White.WithAlpha((byte)Math.Round(Math.Clamp(alpha, 0, 1) * 255)), FilterQuality = SKFilterQuality.Medium };
