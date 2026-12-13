@@ -595,9 +595,11 @@ final class DeskModel: ObservableObject {
                                 then: { if live { state.showCurrent() } })
 
         case .song(let reference):
+            // Збірник — такий, яким його бачить вкладка: щойно набрана, ще
+            // не збережена пісня в ньому вже є (`AppState.songBook`).
             guard let library = state.songLibrary,
                   let entry = library.entry(fileName: reference.bookFileName),
-                  let book = library.book(entry.id),
+                  let book = state.songBook(entry.id),
                   let song = reference.song(in: book),
                   // Песня целиком начинается с первой части — как двойной
                   // щелчок по названию песни (5.3.2).
@@ -937,11 +939,17 @@ final class DeskModel: ObservableObject {
                 NativeTrace.say("історія: пісенника «\(record.songBookFileName)» немає")
                 return
             }
+            // Пісню із запису могли видалити зі збірника: тоді не показуємо
+            // нічого — а не сусідню, що стала на її місце.
+            guard let book = state.songBook(entry.id), book.songs.indices.contains(record.songIndex) else {
+                NativeTrace.say("історія: пісні №\(record.songIndex + 1) у «\(entry.id)» вже немає")
+                return
+            }
             state.mode = .songs
             state.songBookID = entry.id
             state.songIndex = record.songIndex
             state.songPartIndex = record.partIndex
-            if show, let book = library.book(entry.id), book.songs.indices.contains(record.songIndex) {
+            if show {
                 let song = book.songs[record.songIndex]
                 if let part = song.parts.first(where: { $0.index == record.partIndex }) ?? song.parts.first {
                     state.showSongPart(song, part)
@@ -957,6 +965,84 @@ final class DeskModel: ObservableObject {
             TextModuleModel.shared.receive(reference: record.reference, text: record.quote)
             if show { state.showCurrent() }
         }
+    }
+
+    // MARK: - Пісні переїхали в збірнику
+
+    /// Пісенник поправили: пункти Плану й записи «Історії» з піснями цього
+    /// збірника переїжджають на нові місця пісень, а підписи пунктів Плану
+    /// беруть нову назву пісні чи частини. Без цього видалена вище пісня чи
+    /// сортування зсували номери, і пункт Плану виводив у зал чужу пісню.
+    func followSongEdit(book id: String, before: SongBook, after: SongBook,
+                        moves: SongMoves?, state: AppState) {
+        guard let library = state.songLibrary else { return }
+        let isBook: (String) -> Bool = { file in
+            library.entry(fileName: file)?.id.caseInsensitiveCompare(id) == .orderedSame
+        }
+        var planChanged = false
+        if let moves {
+            planChanged = plan.followSongs(moves, isBook: isBook)
+            // План служіння, відкладений на час проповіді, теж тримає пісні номерами.
+            servicePlanAside?.followSongs(moves, isBook: isBook)
+            if history.followSongs(moves, isBook: isBook) { scheduleHistoryAutosave() }
+        }
+        // Підпис пункту — той, що програма сама дала йому з назви пісні й
+        // частини; такий і переписуємо, коли назву поправили.
+        for position in plan.items.indices {
+            let item = plan.items[position]
+            guard case .song(let reference) = item.content, reference.songIndex >= 0,
+                  isBook(reference.bookFileName), after.songs.indices.contains(reference.songIndex) else { continue }
+            // Де пісня й частина стояли до правки; нових до правки не було.
+            let old = moves == nil ? reference.songIndex : moves?.oldSong(reference.songIndex)
+            guard let old, before.songs.indices.contains(old) else { continue }
+            var oldPart: Int?
+            if let part = reference.partIndex {
+                oldPart = moves == nil ? part : moves?.oldPart(part, ofOldSong: old)
+                if oldPart == nil { continue }
+            }
+            let was = Self.songCaption(reference, song: before.songs[old], part: oldPart)
+            let now = Self.songCaption(reference, song: after.songs[reference.songIndex], part: reference.partIndex)
+            guard let was, let now, was != now, item.title == was.title else { continue }
+            var renamed = item
+            renamed.title = now.title
+            if item.subtitle == was.subtitle { renamed.subtitle = now.subtitle }
+            plan.replace(at: position, with: renamed)
+            planChanged = true
+        }
+        if planChanged { schedulePlanAutosave() }
+    }
+
+    /// Незбережені правки збірника відкинули — посилання назад до файла.
+    func followSongDiscard(book id: String, moves: SongMoves, state: AppState) {
+        guard let library = state.songLibrary else { return }
+        let isBook: (String) -> Bool = { file in
+            library.entry(fileName: file)?.id.caseInsensitiveCompare(id) == .orderedSame
+        }
+        servicePlanAside?.followSongs(moves, isBook: isBook)
+        if plan.followSongs(moves, isBook: isBook) { schedulePlanAutosave() }
+        if history.followSongs(moves, isBook: isBook) { scheduleHistoryAutosave() }
+    }
+
+    /// Програма закривається: План та «Історія» — на диск одразу, не чекаючи
+    /// відкладеного запису, бо після виходу його вже ніхто не зробить.
+    func writeJournalsNow() {
+        planAutosave?.cancel()
+        historyAutosave?.cancel()
+        // План проповіді — гість: «останнім планом» його не пишемо (див. `schedulePlanAutosave`).
+        if servicePlanAside == nil { try? plan.journal().write(to: Self.autosaveURL) }
+        try? history.write(to: Self.historyURL)
+    }
+
+    /// Підпис пункту Плану, який програма дала б пісні чи її частині.
+    private static func songCaption(_ reference: PlanItem.SongPartReference, song: Song,
+                                    part: Int?) -> (title: String, subtitle: String?)? {
+        if let part {
+            guard song.parts.indices.contains(part) else { return nil }
+            let item = PlanItem.songPart(bookFileName: reference.bookFileName, song: song, part: song.parts[part])
+            return (item.title, item.subtitle)
+        }
+        let item = PlanItem.song(bookFileName: reference.bookFileName, song: song)
+        return (item.title, item.subtitle)
     }
 
     /// Номер класса книг в нумерации оригинала — им подписано поле `Class`.

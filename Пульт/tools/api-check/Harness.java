@@ -36,6 +36,11 @@ public final class Harness {
         check("указка ×5", io(() -> { for (int i = 0; i < 5; i++) api.pointer(0.1 * i, 0.5, "#FFD91A", 0.14, 0.45); }));
         check("указка геть", io(api::pointerOff));
         check("наближення 2×", io(() -> api.zoom(2, 0.4, 0.4)));
+        // Відбиток списку пісень (13.12.2026): за ним пульт і планшет перечитують перелік.
+        check("стан: відбиток списку пісень (songList)", io(() -> {
+            State s = api.state(0);
+            if (!"1.1".equals(s.songList)) throw new IllegalStateException("songList «" + s.songList + "»");
+        }));
         check("стан: сторінка 3, фото 1, наближення 2", io(() -> {
             State s = api.state(0);
             if (s.pageIndex != 3) throw new IllegalStateException("сторінка " + s.pageIndex);

@@ -38,6 +38,10 @@ public sealed partial class AppState
     List<SongSlide> _songPages = new();
     int _songPageIndex;
     (Song Song, SongPart Part)? _shownSong;
+    /// Збірник пісні на слайді. Пісню могли показати з Плану, а потім перейти
+    /// на іншу вкладку збірника: правка того, іншого, збірника пісні на слайді
+    /// не стосується. Порожньо — пісня вже ні з чим не пов'язана.
+    string _shownSongBookId = "";
     string _liveSongTitle = "";
 
     /// Пісня на слайді (тримаємо, а не шукаємо заново: збирання слайда — на будь-яку зміну).
@@ -98,8 +102,23 @@ public sealed partial class AppState
     public List<SongMatch> SongMatches =>
         SongLibrary is { } library && _songBookId.Length > 0 ? library.Search(SongQuery, _songBookId) : new List<SongMatch>();
 
+    /// Пісенник, відкритий у вкладці «Пісні», разом із правками, що ще не лягли
+    /// на диск. Ставить вкладка; `null` — цього збірника в ній немає.
+    public Func<string, SongBook?>? OpenSongBook;
+
+    /// Пісенник за ім'ям — таким, яким його бачить оператор у вкладці.
+    ///
+    /// Каталог знає збірник лише таким, яким той лежить на диску, а вкладка
+    /// показує й незбережене: нову пісню, набрану вручну, видно в списку і в
+    /// залі одразу. План, «Історія» і планшет брали пісню з каталогу — і нової
+    /// пісні не бачили, поки програму не перезапустять (власник 13.12.2026:
+    /// «программа не видит новую песню… После перезапуска начинает работать»).
+    public SongBook? SongBookFor(string id) => OpenSongBook?.Invoke(id) ?? SongLibrary?.Book(id);
+
+    /// Номер — місце пісні в збірнику; беремо її з того самого збірника, що й
+    /// список: інакше щойно набраної пісні немає.
     public Song? SelectedSong =>
-        SongIndex is { } index && SongLibrary?.Book(_songBookId)?.Songs is { } songs && index >= 0 && index < songs.Count ? songs[index] : null;
+        SongIndex is { } index && SongBookFor(_songBookId)?.Songs is { } songs && index >= 0 && index < songs.Count ? songs[index] : null;
 
     /// Стрілки на вкладці «Пісні» гортають частини пісні. Край пісні теж наш: інакше
     /// стрілка на останньому куплеті підмінила б слайд місцем Писання.
@@ -122,7 +141,10 @@ public sealed partial class AppState
         if (next < 0 || next >= song.Parts.Count) return true;
         var part = song.Parts[next];
         SongPartIndex = part.Index;
-        ShowSongPart(song, part);
+        // Крок усередині пісні на слайді — збірник той самий, що й був, хоч би
+        // яку вкладку збірника оператор відтоді відкрив.
+        if (_shownSong != null) { ComposeSongPart(song, part); RememberSongState(); }
+        else ShowSongPart(song, part);
         // Назад — на ОСТАННЮ сторінку попередньої частини.
         if (delta < 0 && _songPages.Count > 1)
         {
@@ -137,15 +159,66 @@ public sealed partial class AppState
     /// Частина пісні йде на слайд так само, як вірш: свій текст, своя адреса.
     public void ShowSongPart(Song song, SongPart part)
     {
-        _shownSong = (song, part);
-        var isLast = song.Parts.Count > 0 && song.Parts[^1].Index == part.Index;
-        _songPages = _songComposer.Slides(part, song, SongBookShortName, isLast);
-        _songPageIndex = 0;
-        ShowSongPage();
+        _shownSongBookId = _songBookId;
+        ComposeSongPart(song, part);
         RememberSongState();
     }
 
-    string SongBookShortName => AllSongBooks.FirstOrDefault(b => b.Id == _songBookId).ShortName ?? "";
+    /// Сторінки частини — без зміни збірника, з якого пісня на слайді.
+    void ComposeSongPart(Song song, SongPart part, int page = 0)
+    {
+        _shownSong = (song, part);
+        var isLast = song.Parts.Count > 0 && song.Parts[^1].Index == part.Index;
+        _songPages = _songComposer.Slides(part, song, ShortNameOfSongBook(_shownSongBookId), isLast);
+        _songPageIndex = page >= 0 && page < _songPages.Count ? page : 0;
+        ShowSongPage();
+    }
+
+    /// Коротке ім'я Пісенника — ним підписується адреса, як у Біблії. Відкритий
+    /// у вкладці збірник — з його ще не збереженими атрибутами.
+    string ShortNameOfSongBook(string id)
+    {
+        var book = id.Length == 0 ? _songBookId : id;
+        if (OpenSongBook?.Invoke(book) is { } open) return open.ShortName;
+        return AllSongBooks.FirstOrDefault(b => string.Equals(b.Id, book, StringComparison.OrdinalIgnoreCase)).ShortName ?? "";
+    }
+
+    /// Пісенник поправили у вкладці. Пісня на слайді переїжджає разом із
+    /// правкою і бере новий текст; зал, що показує ту саму сторінку, бачить
+    /// виправлене одразу — без повторного показу (власник 13.12.2026: «все
+    /// обновления изменений должны происходить на лету»). `book` — збірник
+    /// після правки; `null` — правки відкинули.
+    public void FollowSongEdit(string id, SongMoves? moves, SongBook? book)
+    {
+        if (_shownSong is not { } shown || _shownSongBookId.Length == 0
+            || !string.Equals(_shownSongBookId, id, StringComparison.OrdinalIgnoreCase)) return;
+        var oldSong = shown.Song.Index;
+        var oldPart = shown.Song.Parts.FindIndex(p => p.Index == shown.Part.Index);
+        if (oldPart < 0) oldPart = 0;
+        var place = moves == null ? oldSong : moves.Song(oldSong);
+        // Пісню видалили чи правки відкинули — на слайді лишається показане, а
+        // наступні правки збірника цієї пісні вже не стосуються.
+        if (place is not { } at || book == null || at < 0 || at >= book.Songs.Count || book.Songs[at].Parts.Count == 0)
+        {
+            _shownSongBookId = "";
+            return;
+        }
+        var song = book.Songs[at];
+        var partPlace = (moves == null ? oldPart : moves.Part(oldPart, oldSong)) ?? oldPart;
+        var part = song.Parts[Math.Clamp(partPlace, 0, song.Parts.Count - 1)];
+        if (song.Equals(shown.Song) && part == shown.Part) return;
+        // Зал показує рівно ту сторінку, що й передпоказ, — тоді й він бере
+        // виправлене. Показує інше — його не чіпаємо.
+        var inHall = IsLive && !IsBlackout && !IsTextHidden && LiveSlide == Slide;
+        if (SongPartIndex == shown.Part.Index) SongPartIndex = part.Index;
+        ComposeSongPart(song, part, _songPageIndex);
+        if (!inHall || LiveSlide == Slide) return;
+        // Не «Показати»: той самий куплет у залі — нового запису «Історії» немає.
+        LiveSlide = Slide;
+        MarkLive();
+        Signals.Shared.Send(Signals.Kind.Live);
+        LiveChanged?.Invoke();
+    }
 
     void ShowSongPage()
     {
@@ -157,7 +230,7 @@ public sealed partial class AppState
     void RefreshSongSlide()
     {
         if (_songPages.Count > 0) ShowSongPage();
-        else if (_shownSong is { } shown) ShowSongPart(shown.Song, shown.Part);
+        else if (_shownSong is { } shown) ComposeSongPart(shown.Song, shown.Part);
         else { Slide = Slide.Blank; Publish(); }
     }
 
@@ -178,12 +251,19 @@ public sealed partial class AppState
             Journal.Say($"історія: пісенника «{record.SongBookFileName}» немає");
             return;
         }
+        // Збірник — такий, яким його бачить вкладка. Пісню із запису могли
+        // видалити: тоді не показуємо нічого — а не сусідню, що стала на її місце.
+        if (SongBookFor(entry.Id) is not { } book || record.SongIndex < 0 || record.SongIndex >= book.Songs.Count)
+        {
+            Journal.Say($"історія: пісні №{record.SongIndex + 1} у «{entry.Id}» вже немає");
+            return;
+        }
         if (Mode != WorkMode.Songs) { Mode = WorkMode.Songs; Signals.Shared.Send(Signals.Kind.Mode); }
         SongBookID = entry.Id;
         SongIndex = record.SongIndex;
         SongPartIndex = record.PartIndex;
         Signals.Shared.Send(Signals.Kind.SongSelection);
-        if (show && SongLibrary.Book(entry.Id) is { } book && record.SongIndex >= 0 && record.SongIndex < book.Songs.Count)
+        if (show)
         {
             var song = book.Songs[record.SongIndex];
             var part = song.Parts.FirstOrDefault(p => p.Index == record.PartIndex);

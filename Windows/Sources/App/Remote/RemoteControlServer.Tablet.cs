@@ -63,13 +63,14 @@ public sealed partial class RemoteControlServer
         };
     }
 
-    static JsonObject SongListJson(AppState state)
+    internal static JsonObject SongListJson(AppState state)
     {
         var model = Songs?.Model;
         var songs = model?.Book?.Songs ?? (IReadOnlyList<Song>)Array.Empty<Song>();
         return new JsonObject
         {
             ["book"] = state.SongBookID,
+            ["revision"] = Songs?.SongListSign ?? "",
             ["selected"] = model?.SongIndex ?? -1,
             ["songs"] = new JsonArray(songs.Select(s => (JsonNode)new JsonObject
             {

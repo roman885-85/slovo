@@ -123,6 +123,9 @@ public final class RemoteActivity extends Activity implements Shell.Host, HallPa
     /// Перелік пісень уже приходив: доти під пошуком «Завантажую…», а не «порожньо».
     private boolean songsLoaded;
     private String songFilter = "", songBookTitle = "";
+    /// Для якого пісенника й якого списку пісень просили перелік — з цим `apply`
+    /// звіряє стан програми.
+    private String songsBookAsked = "", songsListAsked = "";
     private TextView songBookButton, songBack, songNote;
     private ListView songList;
     private final Runnable songSearch = this::searchSongs;
@@ -665,6 +668,16 @@ public final class RemoteActivity extends Activity implements Shell.Host, HallPa
             if (tab == Tab.BIBLE) bible.open();
             if (tab == Tab.SONG) loadSongs();
             if (tab == Tab.SHOW) loadPictures();
+        }
+        // Пісенник змінили на комп'ютері чи в ньому змінився список пісень (додали, прибрали,
+        // переставили, перейменували) — перечитати одразу: у старому переліку номер вибрав би
+        // чужу пісню (власник 13.12.2026: «не приводить к конфликтам»). Інша вкладка — перелік
+        // і так перечитається, щойно її відкриють.
+        if (tab == Tab.SONG && songsLoaded
+                && (!fresh.songBook.equals(songsBookAsked) || !fresh.songList.equals(songsListAsked))) {
+            songFound = null;
+            loadSongs();
+            if (wantsTextSearch()) searchSongs();
         }
         // Фото додали чи прибрали (тут, з планшета чи на комп'ютері) — список перечитати.
         boolean pictureMode = "pictures".equals(fresh.mode);
@@ -1305,6 +1318,8 @@ public final class RemoteActivity extends Activity implements Shell.Host, HallPa
     private void loadSongs() {
         final Api current = api;
         if (current == null) return;
+        songsBookAsked = state.songBook;
+        songsListAsked = state.songList;
         commands.execute(() -> {
             try {
                 JSONObject books = current.get("/api/songs/books");

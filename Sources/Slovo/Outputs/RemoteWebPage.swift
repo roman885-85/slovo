@@ -466,7 +466,7 @@ function apply(fresh) {
   $("previewText").textContent = preview ? L("Передпоказ: ", "Preview: ") + preview.replace(/\n/g, " ") : "";
   if (sideHistory) loadHistory(); else fillPlan();
   if (mode === "songs") {
-    if ((fresh.songBook || "") !== songsBook) loadSongs();
+    if ((fresh.songBook || "") !== songsBook || (fresh.songList || "") !== songsList) loadSongs();
     // Пісню перемкнули не звідси — підсвічення в переліку теж має переїхати.
     else if (((before.song || {}).title || "") !== ((fresh.song || {}).title || "")) { scrollToSong = true; fillSongs(); }
     fillParts();
@@ -942,11 +942,11 @@ $("searchClose").onclick = () => { $("searchBox").classList.remove("shown"); $("
 
 // ---------- Пісні ----------
 
-let songs = [], songsBook = "";
+let songs = [], songsBook = "", songsList = "";
 async function loadSongs() {
   try {
     const [list, bookList] = await Promise.all([api("/api/songs/list"), api("/api/songs/books")]);
-    songs = list.songs || []; songsBook = list.book || "";
+    songs = list.songs || []; songsBook = list.book || ""; songsList = list.revision || "";
     const select = $("songBook"); select.innerHTML = "";
     (bookList.books || []).forEach(b => { const o = document.createElement("option"); o.value = b.id; o.textContent = b.title; select.appendChild(o); });
     select.value = songsBook;

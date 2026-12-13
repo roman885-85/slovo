@@ -2010,7 +2010,7 @@ final class AppState: ObservableObject {
             // Держим ту же страницу, на которой стоим: пересборка случается
             // от чего угодно, и сбрасывать оператора на начало куплета нельзя.
             if !songPages.isEmpty { showSongPage() } else if let shown = shownSong {
-                showSongPart(shown.song, shown.part)
+                composeSongPart(shown.song, shown.part)
             }
             return
         }
@@ -2377,6 +2377,21 @@ final class AppState: ObservableObject {
         return library.search(songQuery, in: songBookID)
     }
 
+    /// Пісенник, відкритий у вкладці «Пісні», разом із правками, що ще не
+    /// лягли на диск. Ставить вкладка; `nil` — цього збірника в ній немає.
+    var openSongBook: ((String) -> SongBook?)?
+
+    /// Пісенник за ім'ям — таким, яким його бачить оператор у вкладці.
+    ///
+    /// Каталог знає збірник лише таким, яким той лежить на диску, а вкладка
+    /// показує й незбережене: нову пісню, набрану вручну, видно в списку і в
+    /// залі одразу. План, «Історія» і планшет брали пісню з каталогу — і нової
+    /// пісні не бачили, поки програму не перезапустять (власник 13.12:
+    /// «программа не видит новую песню… После перезапуска начинает работать»).
+    func songBook(_ id: String) -> SongBook? {
+        openSongBook?(id) ?? songLibrary?.book(id)
+    }
+
     /// Разбивка библейского текста на страницы — `[Bible]` в настройках
     /// автора: `PageSubDivide`, `VersSubDivide`, `WordWrap`, `fontminsize`.
     ///
@@ -2430,9 +2445,21 @@ final class AppState: ObservableObject {
     private var shownSong: (song: Song, part: SongPart)?
     /// Пісня на слайді — самоперевірці.
     var shownSongForCheck: Song? { shownSong?.song }
+    var shownSongPartForCheck: SongPart? { shownSong?.part }
+    /// Збірник пісні на слайді. Пісню могли показати з Плану, а потім
+    /// перейти на іншу вкладку збірника: правка того, іншого, збірника пісні
+    /// на слайді не стосується. Порожньо — пісня вже ні з чим не пов'язана.
+    private var shownSongBookID = ""
 
     var selectedSong: Song? {
-        guard let index = songIndex, songMatches.indices.contains(index) else { return nil }
+        guard let index = songIndex else { return nil }
+        // Без запиту номер — це місце пісні в збірнику, і брати її треба з того
+        // самого збірника, що й список: інакше щойно набраної пісні немає.
+        if songQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let book = songBook(songBookID), book.songs.indices.contains(index) else { return nil }
+            return book.songs[index]
+        }
+        guard songMatches.indices.contains(index) else { return nil }
         return songMatches[index].song
     }
 
@@ -2468,7 +2495,9 @@ final class AppState: ObservableObject {
 
         let part = song.parts[next]
         songPartIndex = part.index
-        showSongPart(song, part)
+        // Крок усередині пісні на слайді — збірник той самий, що й був, хоч
+        // би яку вкладку збірника оператор відтоді відкрив.
+        if shownSong != nil { composeSongPart(song, part) } else { showSongPart(song, part) }
         // Шагнули назад — встаём на ПОСЛЕДНЮЮ страницу предыдущей части, а не
         // на первую: иначе назад пролистывалось бы через начало каждой части.
         if delta < 0, songPages.count > 1 {
@@ -2481,18 +2510,61 @@ final class AppState: ObservableObject {
 
     /// Часть песни уходит на слайд так же, как стих: свой текст, свой адрес.
     func showSongPart(_ song: Song, _ part: SongPart) {
+        shownSongBookID = songBookID
+        composeSongPart(song, part)
+    }
+
+    /// Сторінки частини — без зміни збірника, з якого пісня на слайді.
+    private func composeSongPart(_ song: Song, _ part: SongPart, page: Int = 0) {
         shownSong = (song, part)
         let isLast = song.parts.last?.index == part.index
         songPages = songComposer.slides(for: part, of: song,
-                                        bookShortName: songBookShortName,
+                                        bookShortName: shortName(ofSongBook: shownSongBookID),
                                         isLastPart: isLast)
-        songPageIndex = 0
+        songPageIndex = songPages.indices.contains(page) ? page : 0
         showSongPage()
     }
 
     /// Краткое имя Песенника — им подписывается адрес, как у Библии.
-    private var songBookShortName: String {
-        songLibrary?.books.first { $0.id == songBookID }?.shortName ?? ""
+    /// Відкритий у вкладці збірник — з його ще не збереженими атрибутами.
+    private func shortName(ofSongBook id: String) -> String {
+        let book = id.isEmpty ? songBookID : id
+        if let open = openSongBook?(book) { return open.shortName }
+        return songLibrary?.entry(book)?.shortName ?? ""
+    }
+
+    /// Пісенник поправили у вкладці. Пісня на слайді переїжджає разом із
+    /// правкою і бере новий текст; зал, що показує ту саму сторінку, бачить
+    /// виправлене одразу — без повторного показу (власник 13.12: «все
+    /// обновления изменений должны происходить на лету»). `book` — збірник
+    /// після правки; `nil` — правки відкинули.
+    func followSongEdit(book id: String, moves: SongMoves?, in book: SongBook?) {
+        guard let shown = shownSong, !shownSongBookID.isEmpty,
+              shownSongBookID.caseInsensitiveCompare(id) == .orderedSame else { return }
+        let oldSong = shown.song.index
+        let oldPart = shown.song.parts.firstIndex { $0.index == shown.part.index } ?? 0
+        let place = moves == nil ? oldSong : moves?.song(oldSong)
+        // Пісню видалили чи правки відкинули — на слайді лишається показане,
+        // а наступні правки збірника цієї пісні вже не стосуються.
+        guard let place, let book, book.songs.indices.contains(place),
+              !book.songs[place].parts.isEmpty else {
+            shownSongBookID = ""
+            return
+        }
+        let song = book.songs[place]
+        let partPlace = (moves == nil ? oldPart : moves?.part(oldPart, ofSong: oldSong)) ?? oldPart
+        let part = song.parts[min(max(partPlace, 0), song.parts.count - 1)]
+        guard song != shown.song || part != shown.part else { return }
+        // Зал показує рівно ту сторінку, що й передпоказ, — тоді й він бере
+        // виправлене. Показує інше — його не чіпаємо.
+        let inHall = isLive && !isBlackout && !isTextHidden && liveSlide == slide
+        if songPartIndex == shown.part.index { songPartIndex = part.index }
+        composeSongPart(song, part, page: songPageIndex)
+        if inHall, liveSlide != slide {
+            liveSlide = slide
+            markLive()
+            pushToOutputs()
+        }
     }
 
     /// Вывести текущую страницу части.

@@ -60,6 +60,11 @@ INSTALLED = {"bible/kulish"}
 RESOURCE_WORK = {"busy": False, "title": "", "done": 0, "total": 0, "percent": 0, "installed": [], "failures": [], "finished": False}
 totals = {}
 pointer_wake = [0.0, False]
+# Пісні стенда. Команда «stand-song-add» ставить нову пісню на початок (старі номери
+# зсуваються, як після правки у «Слові») і міняє відбиток списку: так видно, чи пульт і
+# планшет на емуляторі перечитують перелік самі (13.12.2026).
+SONGS = [{"index": 0, "number": 1, "title": "Пісня", "subtitle": ""}]
+song_revision = [1]
 
 
 def count(kind, amount=1):
@@ -154,7 +159,7 @@ def state_json():
         "zoom": {"on": s["zoom"][0] > 1.001, "zoom": s["zoom"][0], "x": s["zoom"][1], "y": s["zoom"][2],
                  "least": 1, "most": 6},
         "hall": {"kind": "still", "title": s["shown"]},
-        "plan": [], "songBook": "",
+        "plan": [], "songBook": "", "songList": "1.%d" % song_revision[0],
         # Як «Слово» 1.4.4: список фото — завжди (число й відбиток назв).
         "pictures": {"count": len(PICTURES), "sign": sign(PICTURES)},
     }
@@ -230,7 +235,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/songs/books":
             return self.send(200, {"books": [{"id": "test", "title": "Стенд", "short": ""}], "current": "test"})
         if path == "/api/songs/list":
-            return self.send(200, {"book": "test", "selected": -1, "songs": [{"index": 0, "number": 1, "title": "Пісня", "subtitle": ""}]})
+            with lock:
+                listing = {"book": "test", "revision": "1.%d" % song_revision[0], "selected": -1,
+                           "songs": [dict(song) for song in SONGS]}
+            return self.send(200, listing)
         if path == "/api/bible/books":
             return self.send(200, {"translation": {"id": "t", "name": "Стенд"},
                                    "translations": [{"id": "t", "name": "Стенд"}, {"id": "k", "name": "Куліш"}],
@@ -258,6 +266,16 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         name = url.path[len("/api/"):]
+        if name == "stand-song-add":
+            count("other")
+            with lock:
+                SONGS.insert(0, {"title": str(body.get("text") or "Нова пісня %d" % (len(SONGS) + 1)), "subtitle": ""})
+                for position, song in enumerate(SONGS):
+                    song["index"], song["number"] = position, position + 1
+                song_revision[0] += 1
+                total = len(SONGS)
+            bump(hall=False)
+            return self.send(200, {"ok": True, "count": total})
         if OLD and name in ("picture-remove", "pictures-clear", "deck-remove", "decks-clear"):
             count("other")
             return self.send(404, {"error": "немає такої команди: %s" % name})

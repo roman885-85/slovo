@@ -143,6 +143,13 @@ public struct ServiceHistory: Sendable, Hashable {
         records.removeAll { $0.id == id }
     }
 
+    /// Запис на тому самому місці списку, але з іншим вмістом — коли пісня,
+    /// на яку він вказує, переїхала в збірнику (`followSongs`).
+    public mutating func replace(at position: Int, with record: HistoryRecord) {
+        guard records.indices.contains(position) else { return }
+        records[position] = record
+    }
+
     public mutating func removeAll() {
         records.removeAll()
     }

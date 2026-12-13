@@ -255,6 +255,96 @@ public sealed class SongBookEditor
         Book = book.Copy();
         Url = url;
         IsModified = isModified;
+        SettleMarks();
+    }
+
+    // ── Мітки пісень і частин ───────────────────────────────────────────────
+
+    /// Мітка кожної пісні — це сама пісня, а не її місце: хоч куди пісню
+    /// переставили, мітка та сама. Пісні з файла мають мітку свого місця у
+    /// файлі, нові — від `FreshMark`. Звідси видно і куди переїхала кожна
+    /// пісня за правку (`MovesSince`), і куди вона повернеться, якщо правки
+    /// відкинути (`MovesToSaved`). Потрібно Плану й «Історії»: вони тримають
+    /// пісню номером (див. `SongMoves`).
+    readonly List<int> _songMarks = new();
+    /// Мітки частин кожної пісні — за тим самим правилом.
+    readonly List<List<int>> _partMarks = new();
+    /// Мітки на мить останнього збереження (чи відкриття) — тобто файл.
+    Marks _savedMarks = new(Array.Empty<int>(), Array.Empty<int[]>());
+    /// Перша мітка новонародженої пісні чи частини: вища за будь-яке місце у файлі.
+    public const int FreshMark = 1 << 30;
+    int _nextMark = FreshMark;
+
+    /// Знімок міток — щоб після правки спитати, що куди переїхало.
+    public sealed class Marks
+    {
+        public readonly IReadOnlyList<int> Songs;
+        public readonly IReadOnlyList<IReadOnlyList<int>> Parts;
+
+        public Marks(IReadOnlyList<int> songs, IReadOnlyList<IReadOnlyList<int>> parts)
+        {
+            Songs = songs;
+            Parts = parts;
+        }
+
+        public bool SameAs(Marks other) =>
+            Songs.SequenceEqual(other.Songs) && Parts.Count == other.Parts.Count
+            && Parts.Zip(other.Parts).All(pair => pair.First.SequenceEqual(pair.Second));
+    }
+
+    public IReadOnlyList<int> SongMarks => _songMarks;
+
+    public Marks CurrentMarks => new(_songMarks.ToArray(), _partMarks.Select(parts => (IReadOnlyList<int>)parts.ToArray()).ToArray());
+
+    /// Куди переїхали пісні й частини від знімка `before`; `null` — усе на місцях.
+    public SongMoves? MovesSince(Marks before) => SongMoves.Between(before, CurrentMarks);
+
+    /// Куди повернуться посилання, якщо незбережені правки відкинути і збірник
+    /// знову стане таким, як у файлі: пісні з файла — на свої місця, нових
+    /// пісень і частин не стане. `null` — повертати нічого.
+    public SongMoves? MovesToSaved => SongMoves.Between(CurrentMarks, _savedMarks);
+
+    int NewMark() => _nextMark++;
+
+    /// Мітки = місця у файлі: на відкритті й після збереження.
+    void SettleMarks()
+    {
+        _songMarks.Clear();
+        _partMarks.Clear();
+        for (var position = 0; position < Book.Songs.Count; position++)
+        {
+            _songMarks.Add(position);
+            _partMarks.Add(Enumerable.Range(0, Book.Songs[position].Parts.Count).ToList());
+        }
+        _savedMarks = CurrentMarks;
+    }
+
+    /// Пісні з текстового файла (5.3.8.4) уже лягли в `imported`: у кінець — і
+    /// старі пісні на своїх місцях, чи замість усіх — і старих не стало.
+    public void TakeImported(SongBook imported, bool replacing)
+    {
+        var keep = replacing ? 0 : Math.Min(_songMarks.Count, imported.Songs.Count);
+        _songMarks.RemoveRange(keep, _songMarks.Count - keep);
+        _partMarks.RemoveRange(keep, _partMarks.Count - keep);
+        foreach (var song in imported.Songs.Skip(keep))
+        {
+            _songMarks.Add(NewMark());
+            _partMarks.Add(song.Parts.Select(_ => NewMark()).ToList());
+        }
+        Book = imported;
+        Touch();
+    }
+
+    /// Частини пісні змінили як цілість (правка атрибутів разом із текстом):
+    /// котра стала котрою — не відомо, тож тримаємося місць. Зайві мітки
+    /// відпадають, новим частинам — нові.
+    void FitPartMarks(int songIndex)
+    {
+        if (songIndex < 0 || songIndex >= _partMarks.Count || !HasSong(songIndex)) return;
+        var count = Book.Songs[songIndex].Parts.Count;
+        var current = _partMarks[songIndex];
+        if (current.Count > count) current.RemoveRange(count, current.Count - count);
+        while (current.Count < count) current.Add(NewMark());
     }
 
     /// `SongBookEditor(fileAt:)`.
@@ -298,6 +388,7 @@ public sealed class SongBookEditor
         var target = SongBookJSON.Save(Book, destination);
         Url = target;
         IsModified = false;
+        SettleMarks();
         return target;
     }
 
@@ -383,6 +474,8 @@ public sealed class SongBookEditor
         var inserted = song.Copy();
         inserted.Index = target;
         Book.Songs.Insert(target, inserted);
+        _songMarks.Insert(target, NewMark());
+        _partMarks.Insert(target, inserted.Parts.Select(_ => NewMark()).ToList());
         // Усе, що стояло починаючи з цієї позиції, зсунулося на одиницю —
         // посилання в групах зобов'язані зсунутися разом із піснями.
         RemapGroups(index => index < target ? index : index + 1);
@@ -397,6 +490,8 @@ public sealed class SongBookEditor
     {
         if (!HasSong(index)) return;
         Book.Songs.RemoveAt(index);
+        _songMarks.RemoveAt(index);
+        _partMarks.RemoveAt(index);
         // «Внимание! Песня будет удалена из всех групп.» — повідомлення оригіналу.
         foreach (var group in Book.Groups) group.SongIndices.RemoveAll(member => member == index);
         RemapGroups(member => member < index ? member : member - 1);
@@ -418,6 +513,7 @@ public sealed class SongBookEditor
         mutate(Book.Songs[index]);
         Book.Songs[index].Index = index;
         RenumberParts(index);
+        FitPartMarks(index);
         Touch();
     }
 
@@ -442,6 +538,12 @@ public sealed class SongBookEditor
         var song = Book.Songs[index];
         Book.Songs.RemoveAt(index);
         Book.Songs.Insert(target, song);
+        var mark = _songMarks[index];
+        _songMarks.RemoveAt(index);
+        _songMarks.Insert(target, mark);
+        var partMarks = _partMarks[index];
+        _partMarks.RemoveAt(index);
+        _partMarks.Insert(target, partMarks);
         RemapGroups(old =>
         {
             if (old == index) return target;
@@ -484,6 +586,12 @@ public sealed class SongBookEditor
         var sorted = Enumerable.Range(0, songs.Count).OrderBy(position => position, Comparer<int>.Create(less)).ToList();
 
         Book.Songs = sorted.Select(position => songs[position]).ToList();
+        var songMarks = sorted.Select(position => _songMarks[position]).ToList();
+        var partMarksSorted = sorted.Select(position => _partMarks[position]).ToList();
+        _songMarks.Clear();
+        _songMarks.AddRange(songMarks);
+        _partMarks.Clear();
+        _partMarks.AddRange(partMarksSorted);
         var mapping = new Dictionary<int, int>();
         for (var newIndex = 0; newIndex < sorted.Count; newIndex++) mapping[sorted[newIndex]] = newIndex;
         RemapGroups(old => mapping.TryGetValue(old, out var moved) ? moved : old);
@@ -531,6 +639,7 @@ public sealed class SongBookEditor
         var inserted = part;
         inserted.Index = target;
         parts.Insert(target, inserted);
+        _partMarks[songIndex].Insert(target, NewMark());
         RenumberParts(songIndex);
         Touch();
         return target;
@@ -540,6 +649,7 @@ public sealed class SongBookEditor
     {
         if (!HasSong(songIndex) || !HasPart(songIndex, partIndex)) return;
         Book.Songs[songIndex].Parts.RemoveAt(partIndex);
+        _partMarks[songIndex].RemoveAt(partIndex);
         RenumberParts(songIndex);
         Touch();
     }
@@ -558,6 +668,8 @@ public sealed class SongBookEditor
         if (!HasPart(songIndex, partIndex) || !HasPart(songIndex, target)) return null;
         var parts = Book.Songs[songIndex].Parts;
         (parts[partIndex], parts[target]) = (parts[target], parts[partIndex]);
+        var marks = _partMarks[songIndex];
+        (marks[partIndex], marks[target]) = (marks[target], marks[partIndex]);
         RenumberParts(songIndex);
         Touch();
         return target;
@@ -638,21 +750,26 @@ public sealed class SongBookEditor
         var refrain = parts[refrainIndex];
 
         var rebuilt = new List<SongPart>();
+        var rebuiltMarks = new List<int>();
+        var oldMarks = _partMarks[songIndex];
         var inserted = 0;
         for (var position = 0; position < parts.Count; position++)
         {
             var part = parts[position];
             rebuilt.Add(part);
+            rebuiltMarks.Add(position < oldMarks.Count ? oldMarks[position] : NewMark());
             if (!IsVerse(part, palette)) continue;
             // Якщо приспів і так стоїть наступним, другий примірник не потрібен.
             var next = position + 1;
             if (next < parts.Count && IsSameRefrain(parts[next], refrain)) continue;
             rebuilt.Add(refrain);
+            rebuiltMarks.Add(NewMark());
             inserted += 1;
         }
         if (inserted <= 0) return 0;
 
         Book.Songs[songIndex].Parts = rebuilt;
+        _partMarks[songIndex] = rebuiltMarks;
         RenumberParts(songIndex);
         Touch();
         return inserted;

@@ -1185,6 +1185,9 @@ final class RemoteControlServer {
         json["hall"] = hallJSON(state: state)
         // Відкритий пісенник: змінили на комп'ютері — планшет перечитує пісні.
         json["songBook"] = state.songBookID
+        // Список пісень того самого збірника став іншим (додали, прибрали,
+        // переставили, перейменували) — пульт у браузері теж перечитує.
+        json["songList"] = NativeSongsWorkspace.shared.songListSign
         let desk = DeskModel.shared
         json["plan"] = desk.plan.items.map { item -> [String: Any] in
             ["title": item.title, "subtitle": item.subtitle ?? "", "kind": item.kind.rawValue,

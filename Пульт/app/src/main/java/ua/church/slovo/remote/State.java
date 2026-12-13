@@ -72,6 +72,11 @@ final class State {
     String hallTitle = "";
     /// Відкритий пісенник: змінили на комп'ютері — планшет перечитує пісні.
     String songBook = "";
+    /// Відбиток списку пісень того самого пісенника: пісню додали, прибрали,
+    /// переставили чи перейменували на комп'ютері — список перечитати, інакше
+    /// номер зі старого переліку вибрав би чужу пісню. «Слово» до 13.12.2026
+    /// його не шле (порожньо) — тоді лишається звірка за пісенником.
+    String songList = "";
     int pageIndex = -1;
     int pageLocal = -1;
     int pageCount;
@@ -206,6 +211,7 @@ final class State {
             state.hallTitle = hall.optString("title", "");
         }
         state.songBook = json.optString("songBook", "");
+        state.songList = json.optString("songList", "");
         JSONObject zoom = json.optJSONObject("zoom");
         if (zoom != null) {
             state.zoomOn = zoom.optBoolean("on", false);

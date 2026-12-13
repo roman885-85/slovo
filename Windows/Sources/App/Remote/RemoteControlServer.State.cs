@@ -89,6 +89,9 @@ public sealed partial class RemoteControlServer
         json["hall"] = HallJson(state);
         // Відкритий пісенник: змінили на комп'ютері — планшет перечитує пісні.
         json["songBook"] = state.SongBookID;
+        // Список пісень того самого збірника став іншим (додали, прибрали,
+        // переставили, перейменували) — пульт у браузері теж перечитує.
+        json["songList"] = Songs?.SongListSign ?? "";
         json["plan"] = new JsonArray(state.Plan.Items.Select(item => (JsonNode)new JsonObject
         {
             ["title"] = item.Title, ["subtitle"] = item.Subtitle ?? "", ["kind"] = item.Kind.RawValue(), ["current"] = state.PlanSelection.Contains(item.Id),

@@ -14,6 +14,10 @@ namespace Slovo.App;
 
 public static class Alert
 {
+    /// Питання, що зараз стоїть на екрані, — перевіркам без екрана: вони
+    /// відповідають його ж кнопкою, як людина (`SongsLiveCheck`).
+    public static Window? Shown { get; private set; }
+
     /// `owner` — чиє це питання (вікно, над яким воно стає); без нього — «Параметри» чи головне.
     public static void Ask(string title, string message, IReadOnlyList<string> buttons, Action<int>? answer = null, Window? owner = null)
     {
@@ -31,7 +35,11 @@ public static class Alert
             b.Pressed = () => { chosen = index; window.Close(); };
             row.Children.Add(b);
         }
-        window.Closed += (_, _) => answer?.Invoke(chosen < 0 ? buttons.Count - 1 : chosen);
+        window.Closed += (_, _) =>
+        {
+            if (Shown == window) Shown = null;
+            answer?.Invoke(chosen < 0 ? buttons.Count - 1 : chosen);
+        };
         window.Content = new StackPanel
         {
             Margin = new Thickness(20), Spacing = 10,
@@ -43,6 +51,7 @@ public static class Alert
             },
         };
         var parent = owner ?? (Window?)SettingsWindow.Shared ?? MainWindow.Shared;
+        Shown = window;
         if (parent is { IsVisible: true }) window.ShowDialog(parent); else window.Show();
     }
 

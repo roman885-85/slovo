@@ -109,9 +109,10 @@ extension RemoteControlServer {
             respond(connection, 404, ["error": OurWords.t("нет такого песенника")]); return
         }
         // Свій формат — у `.vbm` на льоту: планшет розбирає лише його.
+        // Збірник — як у вкладці «Пісні», разом із ще не збереженою новою піснею.
         let data: Data?
         if SongBookJSON.isSongBookFile(entry.url) {
-            data = library.book(entry.id).flatMap { try? SongBookWriter.data(for: $0) }
+            data = state.songBook(entry.id).flatMap { try? SongBookWriter.data(for: $0) }
         } else {
             data = try? Data(contentsOf: entry.url)
         }
@@ -271,7 +272,7 @@ extension RemoteControlServer {
                    $0.url.lastPathComponent.caseInsensitiveCompare(file) == .orderedSame
                        || $0.url.deletingPathExtension().lastPathComponent.lowercased() == stem
                }),
-               let book = library.book(found.id), book.songs.indices.contains(index),
+               let book = state.songBook(found.id), book.songs.indices.contains(index),
                title.isEmpty || book.songs[index].title == title {
                 return PlanItem.song(bookFileName: found.url.lastPathComponent, song: book.songs[index])
             }

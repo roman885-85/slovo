@@ -203,7 +203,9 @@ public sealed partial class AppState
             }
             case PlanItemKind.Song when item.SongPart is { } reference:
             {
-                if (SongLibrary?.EntryForFileName(reference.BookFileName) is not { } entry || SongLibrary.Book(entry.Id) is not { } book
+                // Збірник — такий, яким його бачить вкладка: щойно набрана, ще не
+                // збережена пісня в ньому вже є (`SongBookFor`).
+                if (SongLibrary?.EntryForFileName(reference.BookFileName) is not { } entry || SongBookFor(entry.Id) is not { } book
                     || reference.SongIn(book) is not { } song)
                 {
                     Journal.Say($"план: пісні «{reference.BookFileName}» №{reference.SongIndex + 1} немає");
@@ -230,6 +232,74 @@ public sealed partial class AppState
                 if (OpenPlanFile?.Invoke(file.Path, live) != true) Journal.Say($"план: «{file.Name}» не показ і не плеєр");
                 break;
         }
+    }
+
+    // --- Пісні переїхали в збірнику ------------------------------------------------------
+
+    /// Пісенник поправили: пункти Плану й записи «Історії» з піснями цього
+    /// збірника переїжджають на нові місця пісень, а підписи пунктів Плану
+    /// беруть нову назву пісні чи частини. Без цього видалена вище пісня чи
+    /// сортування зсували номери, і пункт Плану виводив у зал чужу пісню.
+    public void FollowSongEdit(string id, SongBook before, SongBook after, SongMoves? moves)
+    {
+        if (SongLibrary is not { } library) return;
+        bool IsBook(string file) => library.EntryForFileName(file) is { } entry && string.Equals(entry.Id, id, StringComparison.OrdinalIgnoreCase);
+        var planChanged = false;
+        if (moves != null)
+        {
+            planChanged = _plan.FollowSongs(moves, IsBook);
+            // План служіння, відкладений на час проповіді, теж тримає пісні номерами.
+            _servicePlanAside?.FollowSongs(moves, IsBook);
+            if (History.FollowSongs(moves, IsBook)) { SaveHistory(); Signals.Shared.Send(Signals.Kind.History); }
+        }
+        // Підпис пункту — той, що програма сама дала йому з назви пісні й
+        // частини; такий і переписуємо, коли назву поправили.
+        for (var position = 0; position < _plan.Count; position++)
+        {
+            var item = _plan.Items[position];
+            if (item.SongPart is not { } reference || reference.SongIndex < 0 || !IsBook(reference.BookFileName)
+                || reference.SongIndex >= after.Songs.Count) continue;
+            // Де пісня й частина стояли до правки; нових до правки не було.
+            if ((moves == null ? reference.SongIndex : moves.OldSong(reference.SongIndex)) is not { } old
+                || old < 0 || old >= before.Songs.Count) continue;
+            int? oldPart = null;
+            if (reference.PartIndex is { } part)
+            {
+                oldPart = moves == null ? part : moves.OldPart(part, old);
+                if (oldPart == null) continue;
+            }
+            if (SongCaption(reference, before.Songs[old], oldPart) is not { } was
+                || SongCaption(reference, after.Songs[reference.SongIndex], reference.PartIndex) is not { } now
+                || was == now || item.Title != was.Title) continue;
+            _plan.Replace(position, item with { Title = now.Title, Subtitle = item.Subtitle == was.Subtitle ? now.Subtitle : item.Subtitle });
+            planChanged = true;
+        }
+        if (!planChanged) return;
+        SchedulePlanAutosave();
+        PlanChanged();
+    }
+
+    /// Незбережені правки збірника відкинули — посилання назад до файла.
+    public void FollowSongDiscard(string id, SongMoves moves)
+    {
+        if (SongLibrary is not { } library) return;
+        bool IsBook(string file) => library.EntryForFileName(file) is { } entry && string.Equals(entry.Id, id, StringComparison.OrdinalIgnoreCase);
+        _servicePlanAside?.FollowSongs(moves, IsBook);
+        if (_plan.FollowSongs(moves, IsBook)) { SchedulePlanAutosave(); PlanChanged(); }
+        if (History.FollowSongs(moves, IsBook)) { SaveHistory(); Signals.Shared.Send(Signals.Kind.History); }
+    }
+
+    /// Підпис пункту Плану, який програма дала б пісні чи її частині.
+    static (string Title, string? Subtitle)? SongCaption(PlanSongPartReference reference, Song song, int? part)
+    {
+        if (part is { } chosen)
+        {
+            if (chosen < 0 || chosen >= song.Parts.Count) return null;
+            var item = PlanItem.SongPartItem(reference.BookFileName, song, song.Parts[chosen]);
+            return (item.Title, item.Subtitle);
+        }
+        var whole = PlanItem.SongItem(reference.BookFileName, song);
+        return (whole.Title, whole.Subtitle);
     }
 
     // --- Файли плану -------------------------------------------------------------------

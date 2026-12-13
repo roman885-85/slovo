@@ -2220,6 +2220,8 @@ enum Diagnostics {
         ("сторінки-тон", { pagesAndToneSection(state: $0) }),
         ("фонограма-коло", { backingLoopSection(state: $0) }),
         ("план-пісні", { planSongsSection(state: $0) }),
+        ("пісня-вручну", { manualSongSection(state: $0) }),
+        ("пісні-на-льоту", { songsLiveSection(state: $0) }),
         ("пульт-показ", { remoteShowSection(state: $0) }),
         ("передпоказ", { previewTextSection(state: $0) }),
         ("пошук-пісні", { songSearchSection(state: $0) }),

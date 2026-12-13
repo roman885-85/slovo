@@ -33,6 +33,14 @@ public sealed class SongEditorModel
     public Action<string>? OnLibraryChanged;
     public Action<Song, SongPart, bool>? OnPartChosen;
     public Action<Song, SongPart?>? OnAddToPlan;
+    /// Пісенник поправили. Тим, хто тримає пісні номерами (План, «Історія»,
+    /// пісня в залі), — куди що переїхало (`null` — нікуди) і яким збірник був
+    /// до правки: з нього видно, що саме змінилося.
+    public Action<string, SongBook, SongMoves?>? OnEdited;
+    /// Незбережені правки пропадають: «Не зберігати» й перехід на інший
+    /// збірник, перечитування файла, вихід із програми. Посилання мають
+    /// повернутися до пісень такими, якими вони є у файлі.
+    public Action<string, SongMoves>? OnDiscarded;
     public event Action? Changed;
     /// Вікна правки (5.3.9): властивості пісенника/пісні, нова пісня, редактор частини, копіювання.
     public Action<Sheet>? OpenSheet;
@@ -113,6 +121,7 @@ public sealed class SongEditorModel
     {
         if (id == BookId && Editor != null) return true;
         if (!await ConfirmDiscardChanges()) return false;
+        AnnounceDiscard();
         if (url == null)
         {
             Editor = null;
@@ -146,6 +155,7 @@ public sealed class SongEditorModel
         try
         {
             var book = SongBook.FromFile(url);
+            AnnounceDiscard();
             Editor = new SongBookEditor(book, url);
             OnReloaded?.Invoke(BookId, book);
             ResetSelection();
@@ -170,10 +180,36 @@ public sealed class SongEditorModel
 
     void Edit(Action action)
     {
-        if (Editor == null) return;
+        if (Editor is not { } editor) return;
+        // Знімок до правки: Пісенник — клас, тож копія, а мітки кажуть, куди
+        // після правки переїхала кожна пісня.
+        var before = editor.Book.Copy();
+        var marks = editor.CurrentMarks;
         action();
         InvalidateSongList();
         Bump();
+        // Через `Edit` проходять усі правки — тож і решта програми дізнається
+        // про кожну одразу, а не після «Зберегти» чи перезапуску.
+        OnEdited?.Invoke(BookId, before, editor.MovesSince(marks));
+    }
+
+    /// Незбережені правки ось-ось пропадуть: збірник замінюють іншим чи
+    /// перечитують із диска. Посилання на його пісні — назад до файла.
+    void AnnounceDiscard()
+    {
+        if (Editor is not { IsModified: true } editor || editor.MovesToSaved is not { } moves) return;
+        OnDiscarded?.Invoke(BookId, moves);
+    }
+
+    /// Програма закривається, а Пісенник так і не збережено: правки пропадуть
+    /// разом із нею, тож План та «Історія» мусять лягти на диск із номерами
+    /// пісень такими, якими вони є у файлі, — інакше після запуску пункт Плану
+    /// вивів би чужу пісню.
+    public bool DiscardBeforeQuit()
+    {
+        if (Editor is not { IsModified: true } editor || editor.MovesToSaved == null) return false;
+        AnnounceDiscard();
+        return true;
     }
 
     public void EnterEditMode() { if (!HasBook) return; IsEditing = true; Bump(); }
@@ -554,7 +590,9 @@ public sealed class SongEditorModel
             var book = current.Book;
             var added = SongBookTextFile.ImportSongs(text, book, mode, Palette);
             if (added <= 0) { Warn(SongCaptions.Error(2, "Ошибка"), SongCaptions.Message(53, "Песен не найдено")); return; }
-            Editor = new SongBookEditor(book, current.Url, true);
+            // Той самий редактор, а не новий: новий вважав би імпортоване
+            // вмістом файла, і План з «Історією» не знали б, де чиї пісні.
+            current.TakeImported(book, mode == SongBookTextFile.ImportMode.Replace);
             SongIndex = book.Songs.Count == 0 ? null : 0;
             PartIndex = null;
             IsEditing = true;
@@ -563,6 +601,7 @@ public sealed class SongEditorModel
 
     void Adopt(SongBookEditor editor, string id)
     {
+        AnnounceDiscard();
         Editor = editor;
         BookId = id;
         ResetSelection();

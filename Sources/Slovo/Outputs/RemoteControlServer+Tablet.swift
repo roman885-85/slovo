@@ -104,6 +104,7 @@ extension RemoteControlServer {
         let model = NativeSongsWorkspace.shared.model
         let songs = model.book?.songs ?? []
         return ["book": state.songBookID,
+                "revision": NativeSongsWorkspace.shared.songListSign,
                 "selected": model.songIndex ?? -1,
                 "songs": songs.map { ["index": $0.index, "number": $0.index + 1, "title": $0.title,
                                       "subtitle": $0.subtitle ?? ""] }]

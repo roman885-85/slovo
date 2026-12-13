@@ -49,6 +49,12 @@ final class SlovoDelegate: NSObject, NSApplicationDelegate {
     /// Тепер програма просить систему зачекати, гасить зал і трансляцію тим
     /// самим плавним ходом, що й «Сховати», і аж тоді закривається.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Незбережені правки пісенника пропадуть разом із програмою: План та
+        // «Історія» лягають на диск із номерами пісень такими, як у файлі, —
+        // інакше після запуску пункт Плану вивів би чужу пісню.
+        if !fading, NativeSongsWorkspace.shared.model.discardBeforeQuit() {
+            DeskModel.shared.writeJournalsNow()
+        }
         guard !fading, state.projection.isSlideWindowVisible else { return .terminateNow }
         fading = true
         NativeTrace.say("вихід: гашу зал за \(Defaults.hideFadeSeconds) с")

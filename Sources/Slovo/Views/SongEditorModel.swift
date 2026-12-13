@@ -62,6 +62,14 @@ final class SongEditorModel: ObservableObject {
     var onPartChosen: ((Song, SongPart, Bool) -> Void)?
     /// «Добавить в План» — пункт есть только когда План кому-то нужен.
     var onAddToPlan: ((Song, SongPart?) -> Void)?
+    /// Пісенник поправили. Тим, хто тримає пісні номерами (План, «Історія»,
+    /// пісня в залі), — куди що переїхало (`nil` — нікуди) і яким збірник
+    /// був до правки: з нього видно, що саме змінилося.
+    var onEdited: ((String, SongBook, SongMoves?) -> Void)?
+    /// Незбережені правки пропадають: «Не зберігати» й перехід на інший
+    /// збірник, перечитування файла, вихід із програми. Посилання мають
+    /// повернутися до пісень такими, якими вони є у файлі.
+    var onDiscarded: ((String, SongMoves) -> Void)?
 
     enum Sheet: Identifiable {
         case bookAttributes(editable: Bool)
@@ -183,6 +191,7 @@ final class SongEditorModel: ObservableObject {
     func open(bookID id: String, url: URL?, preloaded: SongBook?) -> Bool {
         guard id != bookID || editor == nil else { return true }
         guard confirmDiscardChanges() else { return false }
+        announceDiscard()
 
         guard let url else {
             editor = nil
@@ -214,6 +223,7 @@ final class SongEditorModel: ObservableObject {
         guard confirmDiscardChanges() else { return }
         do {
             let book = try SongBook(fileAt: url)
+            announceDiscard()
             editor = SongBookEditor(book: book, url: url)
             onReloaded?(bookID, book)
             resetSelection()
@@ -236,13 +246,38 @@ final class SongEditorModel: ObservableObject {
 
     /// Общий приём: выполнить правку и сразу перерисовать списки.
     private func edit(_ action: () -> Void) {
-        guard editor != nil else { return }
+        guard let editor else { return }
+        // Знімок до правки: Пісенник — структура, тож це не копія, поки його
+        // не змінили, а мітки кажуть, куди після правки переїхала кожна пісня.
+        let before = editor.book
+        let marks = editor.marks
         action()
         // Готовый список песен после правки устарел: имя могли поменять, не
         // трогая их числа. Сбрасываем здесь — через `edit` проходят все
         // правки песенника, и забыть про какую-то уже нельзя.
         invalidateSongList()
         bump()
+        // Через `edit` проходять усі правки — тож і решта програми дізнається
+        // про кожну одразу, а не після «Зберегти» чи перезапуску.
+        onEdited?(bookID, before, editor.moves(since: marks))
+    }
+
+    /// Незбережені правки ось-ось пропадуть: збірник замінюють іншим чи
+    /// перечитують із диска. Посилання на його пісні — назад до файла.
+    private func announceDiscard() {
+        guard let editor, editor.isModified, let moves = editor.movesToSaved else { return }
+        onDiscarded?(bookID, moves)
+    }
+
+    /// Програма закривається, а Пісенник так і не збережено: правки пропадуть
+    /// разом із нею, тож План та «Історія» мусять лягти на диск із номерами
+    /// пісень такими, якими вони є у файлі, — інакше після запуску пункт
+    /// Плану вивів би чужу пісню.
+    @discardableResult
+    func discardBeforeQuit() -> Bool {
+        guard let editor, editor.isModified, editor.movesToSaved != nil else { return false }
+        announceDiscard()
+        return true
     }
 
     // MARK: - Режим (30.1 / 30.4)
@@ -782,8 +817,9 @@ final class SongEditorModel: ObservableObject {
                 warn(captions.error(2, "Ошибка"), captions.message(53, "Песен не найдено"))
                 return
             }
-            let replacement = SongBookEditor(book: book, url: current.url, isModified: true)
-            editor = replacement
+            // Той самий редактор, а не новий: новий вважав би імпортоване
+            // вмістом файла, і План з «Історією» не знали б, де чиї пісні.
+            current.takeImported(book, replacing: mode == .replace)
             songIndex = book.songs.isEmpty ? nil : 0
             partIndex = nil
             // «Если импорт произошел успешно Песенник можно сохранить,
@@ -793,6 +829,7 @@ final class SongEditorModel: ObservableObject {
     }
 
     private func adopt(_ newEditor: SongBookEditor, id: String) {
+        announceDiscard()
         editor = newEditor
         bookID = id
         resetSelection()

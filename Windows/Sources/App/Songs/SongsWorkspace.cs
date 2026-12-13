@@ -44,6 +44,26 @@ public sealed class SongsWorkspace
     int _openedRevision;
     readonly Dictionary<string, int> _editions = new();
     int? _lastStateSong, _lastStatePart;
+    /// Лічильник змін списку пісень: пульт у браузері звіряє його і, щойно він
+    /// інший, перечитує список — інакше там лишалися б колишні пісні, а
+    /// натиснута в старому списку пісня виводила б чужу.
+    public int SongListRevision
+    {
+        get => _songListRevision;
+        private set
+        {
+            _songListRevision = value;
+            // Телефони чекають у довгому опиті: будимо одразу, як на Mac (там пульт
+            // стежить за моделлю пісень). Правка, що не чіпає ні вибору, ні Плану,
+            // інших сигналів не дає — і новий список дійшов би лише за 15 с.
+            RemoteControlServer.Shared.ScheduleCheck();
+        }
+    }
+    int _songListRevision;
+    /// Відбиток для пультів: з міткою запуску, щоб після перезапуску програми
+    /// той самий лічильник не здався пульту «тим самим списком».
+    public string SongListSign => $"{LaunchMark}.{SongListRevision}";
+    static readonly long LaunchMark = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     bool _builtEditing;
     InterfaceSettings.BookViewMode? _appliedSongView;
     Snapshot _snapshot;
@@ -132,7 +152,34 @@ public sealed class SongsWorkspace
         };
         Model.OnAddToPlan = (song, part) => _state.AddSongToPlan?.Invoke(song, part);
         Model.OnSaved = (id, book) => { _state.AdoptSongBook(id, book); RefreshTabs(); };
-        Model.OnReloaded = (id, book) => { _state.AdoptSongBook(id, book); RefreshTabs(); };
+        // Файл могли поправити ззовні — список пісень на пультах перечитати.
+        Model.OnReloaded = (id, book) => { _state.AdoptSongBook(id, book); RefreshTabs(); SongListRevision++; };
+        // План, «Історія» і планшет беруть пісню з того самого збірника, що й
+        // список, — з усіма правками, навіть ще не збереженими: нова пісня,
+        // набрана вручну, видна їм одразу, як і в списку.
+        _state.OpenSongBook = id => id.Length > 0 && string.Equals(Model.BookId, id, StringComparison.OrdinalIgnoreCase) ? Model.Book : null;
+        // Кожна правка — одразу всій програмі: План та «Історія» їдуть за
+        // піснями, слайд і зал беруть новий текст, вкладка — нову назву
+        // збірника (власник 13.12.2026: «все обновления изменений должны
+        // происходить на лету и не приводить к конфликтам в программе»).
+        Model.OnEdited = (id, before, moves) =>
+        {
+            if (Model.Book is not { } after) return;
+            _state.FollowSongEdit(id, before, after, moves);
+            _state.FollowSongEdit(id, moves, after);
+            if (before.Title != after.Title || before.ShortName != after.ShortName) RefreshTabs();
+            SongListRevision++;
+        };
+        Model.OnDiscarded = (id, moves) =>
+        {
+            // Збірник із файла — у каталозі: туди його кладуть лише відкриття і
+            // «Зберегти». Підписи Плану й пісня на слайді повертаються до нього.
+            var saved = _state.SongLibrary?.Book(id);
+            if (Model.Book is { } before && saved != null) _state.FollowSongEdit(id, before, saved, moves);
+            else _state.FollowSongDiscard(id, moves);
+            _state.FollowSongEdit(id, moves, saved);
+            SongListRevision++;
+        };
         Model.OnLibraryChanged = id => { _state.ReloadLibrary(); _state.SongBookID = id; };
         Model.OpenSheet = sheet => SongSheets.Open(sheet, this);
         // Пошук (8) на вкладці «Пісні» шукає тут: пісні Пісенника, відкрити знахідку, чи вона поточна.
@@ -184,6 +231,17 @@ public sealed class SongsWorkspace
     }
 
     void Do(Action action) { action(); Sync(); }
+
+    // --- Перевіркам (як songButtons, partButtons, clickSong на Mac) ----------------------
+
+    public SongButton? SongButtonForCheck(string name) => _songButtons.GetValueOrDefault(name);
+    public SongButton? PartButtonForCheck(string name) => _partButtons.GetValueOrDefault(name);
+    public IReadOnlyList<SongButton> MainButtonsForCheck => _mainButtons;
+    public SongButton? SaveButtonForCheck => _saveButton;
+    public IReadOnlyList<string> BookTabTitlesForCheck => Header.Tabs.TitlesForCheck;
+    /// Клацання по рядку списку — той самий шлях, що в списку.
+    public void ClickSongForCheck(int row) => ChooseSong(row);
+    public void ClickPartForCheck(int row, bool live) => ChoosePart(row, live);
 
     // --- Підписи, поля ---------------------------------------------------------------
 
@@ -494,6 +552,26 @@ public sealed class SongsWorkspace
         return true;
     }
 
+    /// Пісню змінила сама вкладка — правкою збірника («Створити пісню», копія,
+    /// переміщення, сортування) чи іншим збірником, — і стан програми мусить
+    /// про це знати.
+    ///
+    /// Доти після «Створити пісню» у списку стояла нова пісня, а стан тримав
+    /// колишню: «Додати в План» з планшета клало в План колишню пісню (власник
+    /// 13.12.2026: «путает старые уже внесенные ранее»).
+    ///
+    /// Вибір, що прийшов збоку (План, «Історія»), сюди не доходить: його вже
+    /// взяла `AdoptSongFromState`. А стан, змінений збоку й ще не взятий, — не
+    /// перебиваємо: він відрізняється від `_lastStateSong`.
+    void PublishSongToState()
+    {
+        if (Model.BookId.Length == 0 || !string.Equals(_state.SongBookID, Model.BookId, StringComparison.OrdinalIgnoreCase)) return;
+        if (_state.SongIndex != _lastStateSong && _state.SongIndex != null) return;
+        if (_state.SongIndex == Model.SongIndex) return;
+        _lastStateSong = Model.SongIndex;
+        _state.SongIndex = Model.SongIndex;
+    }
+
     void AdoptPartFromState()
     {
         if (_state.SongPartIndex is not { } number || number == _lastStatePart) return;
@@ -503,7 +581,21 @@ public sealed class SongsWorkspace
 
     public void RefreshTabs()
     {
-        var tabs = _state.SongBooks.Select(e => new SongBookTabs.Tab(e.Id, e.DisplayName, e.ShortName, e.Failure ?? e.DisplayName, e.Url));
+        var open = Model.Book;
+        var tabs = _state.SongBooks.Select(listed =>
+        {
+            // Назва — свіжа: смуга тримає копію записів каталогу, і після
+            // «Зберегти» з новою назвою збірника вкладка лишалася старою до
+            // перезапуску. Відкритий збірник — як у вкладці, з ще не
+            // збереженою правкою атрибутів.
+            var e = _state.SongLibrary?.EntryFor(listed.Id) ?? listed;
+            if (open != null && string.Equals(e.Id, Model.BookId, StringComparison.OrdinalIgnoreCase))
+            {
+                e.Title = open.Title.Length == 0 ? e.Id : open.Title;
+                e.ShortName = open.ShortName;
+            }
+            return new SongBookTabs.Tab(e.Id, e.DisplayName, e.ShortName, e.Failure ?? e.DisplayName, e.Url);
+        });
         Header.Tabs.SetTabs(tabs, Model.BookId, LongBookNames, Captions.T("Песенников нет"));
     }
 
@@ -590,11 +682,13 @@ public sealed class SongsWorkspace
         Signals.Shared.Subscribe(Signals.Kind.SongSelection, () =>
         {
             var fromState = AdoptSongFromState();
+            if (!fromState) PublishSongToState();
             ApplySongSelection(true);
             ReloadParts();
             if (fromState && _state.SongPartIndex is { } number) { _lastStatePart = number; ApplyPart(number); ApplyPartSelection(); }
+            ApplyButtonsForSelection();
         });
-        Signals.Shared.Subscribe(Signals.Kind.SongPart, () => { AdoptPartFromState(); ApplyPartSelection(); });
+        Signals.Shared.Subscribe(Signals.Kind.SongPart, () => { AdoptPartFromState(); ApplyPartSelection(); ApplyButtonsForSelection(); });
         Signals.Shared.Subscribe(Signals.Kind.ListFontSize, () =>
         {
             var size = _state.ListFontSize;
@@ -755,6 +849,16 @@ public sealed class SongsWorkspace
             B(format),
             B(Btn(_partButtons, "unformat", "arrow.uturn.left", SongCaptions.Hint("TBUnformat", "Отмена форматирования"), () => Run(Model.UnformatPart))),
         });
+    }
+
+    /// Кнопки правки — за вибором: вибрали куплет — «Перемістити нижче» й
+    /// «Видалити частину» оживають одразу. Доти кнопки звірялися лише на зміну
+    /// режиму, і після вибору частини лишалися тьмяними (знайшла перевірка
+    /// --songs-check 13.12.2026). Поза правкою панелей не видно — і звіряти нічого.
+    void ApplyButtonsForSelection()
+    {
+        if (!Model.IsEditing) return;
+        ApplyEditMode();
     }
 
     void ApplyEditMode()

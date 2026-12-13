@@ -175,7 +175,16 @@ public sealed class MainWindow : Window
         }
         if (!Program.QuietStart) Opened += (_, _) => StartProjection();
         SettingsStore.Shared.Changed += ApplyPlacement;
-        Closing += (_, _) => { ProjectionController.Shared.SetVisible(false); state.FlushPlanAutosave(); Defaults.Flush(); };
+        Closing += (_, _) =>
+        {
+            ProjectionController.Shared.SetVisible(false);
+            // Незбережені правки пісенника пропадуть разом із програмою: План та
+            // «Історія» лягають на диск із номерами пісень такими, як у файлі, —
+            // інакше після запуску пункт Плану вивів би чужу пісню.
+            Songs?.Model.DiscardBeforeQuit();
+            state.FlushPlanAutosave();
+            Defaults.Flush();
+        };
     }
 
     /// Розміщення вікна слайда — з «Параметри → Основні» (монітор або ручна настройка).

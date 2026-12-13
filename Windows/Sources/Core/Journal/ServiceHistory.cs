@@ -138,6 +138,14 @@ public sealed class ServiceHistory
 
     public void Remove(Guid id) => records.RemoveAll(record => record.Id == id);
 
+    /// Запис на тому самому місці списку, але з іншим вмістом — коли пісня,
+    /// на яку він вказує, переїхала в збірнику (`FollowSongs`).
+    public void Replace(int position, HistoryRecord record)
+    {
+        if (position < 0 || position >= records.Count) return;
+        records[position] = record;
+    }
+
     public void RemoveAll() => records.Clear();
 
     // ── Файл ────────────────────────────────────────────────────────────────

@@ -85,8 +85,9 @@ public sealed partial class RemoteControlServer
         try
         {
             // Свій формат — у .vbm на льоту: планшет розбирає лише його.
+            // Збірник — як у вкладці «Пісні», разом із ще не збереженою новою піснею.
             data = SongBookJSON.IsSongBookFile(entry.Url)
-                ? library.Book(entry.Id) is { } book ? SongBookWriter.Data(book) : null
+                ? state.SongBookFor(entry.Id) is { } book ? SongBookWriter.Data(book) : null
                 : File.ReadAllBytes(entry.Url);
         }
         catch { data = null; }
@@ -164,7 +165,7 @@ public sealed partial class RemoteControlServer
                 if (state.SongLibrary is { } library
                     && library.Books.FirstOrDefault(e => string.Equals(Path.GetFileName(e.Url), file, StringComparison.OrdinalIgnoreCase)
                                                          || Path.GetFileNameWithoutExtension(e.Url).ToLowerInvariant() == stem) is { Id: not null } found
-                    && library.Book(found.Id) is { } book && index >= 0 && index < book.Songs.Count
+                    && state.SongBookFor(found.Id) is { } book && index >= 0 && index < book.Songs.Count
                     && (title.Length == 0 || book.Songs[index].Title == title))
                     return PlanItem.SongItem(Path.GetFileName(found.Url), book.Songs[index]);
                 // Такого пісенника немає (чи пісня в ньому інша) — слова привіз планшет, їх і показуємо.

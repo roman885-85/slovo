@@ -145,6 +145,8 @@ final class NativeSongBookTabs: NSView {
 
     /// Скільки вкладок зараз на смузі — для самоперевірки.
     var tabCount: Int { tabs.count }
+    /// Повні назви вкладок — самоперевірці.
+    var titlesForCheck: [String] { tabs.map(\.long) }
     private var widths: [CGFloat] = []
     private var offset: CGFloat = 0
     private var currentID = ""

@@ -453,6 +453,11 @@ public static class Snapshot
                 Console.WriteLine($"  план ({st.Plan.Count}): " + string.Join(" | ", st.Plan.Items.Select(i => i.Subtitle is { Length: > 0 } s ? $"{i.Title} - {s}" : i.Title)));
                 Console.WriteLine($"  поданий №{st.Plan.CurrentIndex}, режим {st.Mode}, зал «{st.LiveSlide.Reference}» «{st.LiveSlide.MainText[..Math.Min(40, st.LiveSlide.MainText.Length)]}»");
             }
+            if (args.Contains("--songs-check"))
+            {
+                // Правки Пісенника одразу всій програмі (пісня вручну, План, «Історія», зал, пульт).
+                SongsLiveCheck.Run(window, args);
+            }
             if (Array.IndexOf(args, "--sheet") is var shi and >= 0 && shi + 1 < args.Length && MainWindow.Shared?.Songs is { } songs)
             {
                 // Вікно правки пісенника: book, song, new, part, copy — знімок самого вікна.

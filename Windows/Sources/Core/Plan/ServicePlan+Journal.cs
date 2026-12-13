@@ -145,8 +145,10 @@ public sealed partial record PlanItem
                 if (file.Length == 0) return null;
                 // Немає частини або вона від'ємна — пісня цілком.
                 var part = item.Int("Part") is { } value && value >= 0 ? value : (int?)null;
+                // −1 — пісню видалили зі збірника (`SongMoves`): пункт лишається,
+                // але не вказує на чужу пісню.
                 return new PlanItem(caption.Length == 0 ? file : caption, Shorten(quote),
-                                    PlanContent.OfSong(new PlanSongPartReference(file, Math.Max(item.Int("Song") ?? 0, 0), part)));
+                                    PlanContent.OfSong(new PlanSongPartReference(file, Math.Max(item.Int("Song") ?? 0, -1), part)));
             }
             default:
             {

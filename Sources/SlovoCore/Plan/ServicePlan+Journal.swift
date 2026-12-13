@@ -121,8 +121,10 @@ extension PlanItem {
             guard !file.isEmpty else { return nil }
             self.init(title: caption.isEmpty ? file : caption,
                       subtitle: PlanItem.shorten(quote),
+                      // −1 — пісню видалили зі збірника (`SongMoves`): пункт
+                      // лишається, але не вказує на чужу пісню.
                       content: .song(SongPartReference(bookFileName: file,
-                                                       songIndex: max(item.int("Song") ?? 0, 0),
+                                                       songIndex: max(item.int("Song") ?? 0, -1),
                                                        // Немає частини або вона від'ємна — пісня цілком.
                                                        partIndex: item.int("Part").flatMap { $0 >= 0 ? $0 : nil })))
 

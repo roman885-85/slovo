@@ -101,6 +101,14 @@ final class NativeSongsWorkspace {
     /// вибір — ми чи хтось збоку: план, історія, стрілки.
     private var lastStateSong: Int?
     private var lastStatePart: Int?
+    /// Лічильник змін списку пісень: пульт у браузері звіряє його і, щойно
+    /// він інший, перечитує список — інакше там лишалися б колишні пісні, а
+    /// натиснута в старому списку пісня виводила б чужу.
+    private(set) var songListRevision = 0
+    /// Відбиток для пультів: з міткою запуску, щоб після перезапуску програми
+    /// той самий лічильник не здався пульту «тим самим списком».
+    var songListSign: String { "\(Self.launchMark).\(songListRevision)" }
+    private static let launchMark = Int(Date().timeIntervalSince1970)
     /// Режим правки, під який зібрано панель (30).
     var builtEditing = false
 
@@ -147,6 +155,7 @@ final class NativeSongsWorkspace {
     /// Скільки вкладок Пісенників стоїть на смузі (33). Для самоперевірки:
     /// відкритий збірник у моделі ще не значить, що людина його бачить.
     var bookTabCount: Int { header.tabs.tabCount }
+    var bookTabTitlesForCheck: [String] { header.tabs.titlesForCheck }
 
     /// Вигляд списків з меню «Інтерфейс» — свій у кожного розділу.
     ///
@@ -265,9 +274,43 @@ final class NativeSongsWorkspace {
             self?.state?.songLibrary?.adopt(book, as: id)
             self?.refreshTabs()
         }
+        // План, «Історія» і планшет беруть пісню з того самого збірника, що й
+        // список, — з усіма правками, навіть ще не збереженими: нова пісня,
+        // набрана вручну, видна їм одразу, як і в списку.
+        state.openSongBook = { [weak self] id in
+            guard let model = self?.model, !id.isEmpty,
+                  model.bookID.caseInsensitiveCompare(id) == .orderedSame else { return nil }
+            return model.book
+        }
+        // Кожна правка — одразу всій програмі: План та «Історія» їдуть за
+        // піснями, слайд і зал беруть новий текст, вкладка — нову назву
+        // збірника (власник 13.12: «все обновления изменений должны
+        // происходить на лету и не приводить к конфликтам в программе»).
+        model.onEdited = { [weak self] id, before, moves in
+            guard let self, let state = self.state, let after = self.model.book else { return }
+            DeskModel.shared.followSongEdit(book: id, before: before, after: after, moves: moves, state: state)
+            state.followSongEdit(book: id, moves: moves, in: after)
+            if before.title != after.title || before.shortName != after.shortName { self.refreshTabs() }
+            self.songListRevision &+= 1
+        }
+        model.onDiscarded = { [weak self] id, moves in
+            guard let self, let state = self.state else { return }
+            // Збірник із файла — у каталозі: туди його кладуть лише відкриття
+            // і «Зберегти». Підписи Плану й пісня на слайді повертаються до нього.
+            let saved = state.songLibrary?.book(id)
+            if let before = self.model.book, let saved {
+                DeskModel.shared.followSongEdit(book: id, before: before, after: saved, moves: moves, state: state)
+            } else {
+                DeskModel.shared.followSongDiscard(book: id, moves: moves, state: state)
+            }
+            state.followSongEdit(book: id, moves: moves, in: saved)
+            self.songListRevision &+= 1
+        }
         model.onReloaded = { [weak self] id, book in
             self?.state?.songLibrary?.adopt(book, as: id)
             self?.refreshTabs()
+            // Файл могли поправити ззовні — список пісень на пультах перечитати.
+            self?.songListRevision &+= 1
         }
         model.onLibraryChanged = { [weak self] id in
             self?.state?.reloadLibrary()
@@ -733,6 +776,7 @@ final class NativeSongsWorkspace {
         tokens.append(Signals.shared.subscribe(.songSelection) { [weak self] in
             guard let self else { return }
             let fromState = self.adoptSongFromState()
+            if !fromState { self.publishSongToState() }
             self.applySongSelection(scroll: true)
             self.reloadParts()
             // Пісня прийшла з Плану чи «Історії» — разом із частиною: список
@@ -742,11 +786,13 @@ final class NativeSongsWorkspace {
                 self.applyPart(number: number)
                 self.applyPartSelection()
             }
+            self.applyButtonsForSelection()
         })
         tokens.append(Signals.shared.subscribe(.songPart) { [weak self] in
             guard let self else { return }
             self.adoptPartFromState()
             self.applyPartSelection()
+            self.applyButtonsForSelection()
         })
         tokens.append(Signals.shared.subscribe(.listFontSize) { [weak self] in
             guard let self, let size = self.state?.listFontSize else { return }
@@ -929,6 +975,27 @@ final class NativeSongsWorkspace {
         return true
     }
 
+    /// Пісню змінила сама вкладка — правкою збірника («Створити пісню»,
+    /// копія, переміщення, сортування) чи іншим збірником, — і `AppState`
+    /// мусить про це знати.
+    ///
+    /// Доти після «Створити пісню» у списку стояла нова пісня, а `AppState`
+    /// тримав колишню: куплет нової йшов у зал, а «Історія» записувала колишню
+    /// пісню, і клацання по запису виводило в зал її; планшет так само додавав
+    /// у План колишню (власник 13.12: «путает старые уже внесенные ранее»).
+    ///
+    /// Вибір, що прийшов збоку (План, «Історія»), сюди не доходить: його вже
+    /// взяла `adoptSongFromState`. А стан, змінений збоку й ще не взятий, — не
+    /// перебиваємо: він відрізняється від `lastStateSong`.
+    private func publishSongToState() {
+        guard let state, !model.bookID.isEmpty,
+              state.songBookID.caseInsensitiveCompare(model.bookID) == .orderedSame,
+              state.songIndex == lastStateSong || state.songIndex == nil,
+              state.songIndex != model.songIndex else { return }
+        lastStateSong = model.songIndex
+        state.songIndex = model.songIndex
+    }
+
     /// То же для части: её листают стрелки, и они меняют только `AppState`.
     private func adoptPartFromState() {
         guard let number = state?.songPartIndex, number != lastStatePart else { return }
@@ -977,10 +1044,20 @@ final class NativeSongsWorkspace {
 
     func refreshTabs() {
         guard let state else { return }
-        let tabs = state.songBooks.map { entry in
-            NativeSongBookTabs.Tab(id: entry.id, long: entry.displayName,
-                                   short: entry.shortName, tooltip: entry.failure ?? entry.displayName,
-                                   url: entry.url)
+        let open = model.book
+        let tabs = state.songBooks.map { listed -> NativeSongBookTabs.Tab in
+            // Назва — свіжа: смуга тримає копію записів каталогу, і після
+            // «Зберегти» з новою назвою збірника вкладка лишалася старою до
+            // перезапуску. Відкритий збірник — як у вкладці, з ще не
+            // збереженою правкою атрибутів.
+            var entry = state.songLibrary?.entry(listed.id) ?? listed
+            if let open, entry.id.caseInsensitiveCompare(model.bookID) == .orderedSame {
+                entry.title = open.title.isEmpty ? entry.id : open.title
+                entry.shortName = open.shortName
+            }
+            return NativeSongBookTabs.Tab(id: entry.id, long: entry.displayName,
+                                          short: entry.shortName, tooltip: entry.failure ?? entry.displayName,
+                                          url: entry.url)
         }
         header.tabs.setTabs(tabs, current: model.bookID, longNames: longBookNames,
                             placeholder: OurWords.t("Песенников нет"))

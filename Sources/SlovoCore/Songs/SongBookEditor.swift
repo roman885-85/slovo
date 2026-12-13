@@ -182,6 +182,78 @@ public final class SongBookEditor {
         self.book = book
         self.url = url
         self.isModified = isModified
+        settleMarks()
+    }
+
+    // MARK: - Мітки пісень і частин
+
+    /// Мітка кожної пісні — це сама пісня, а не її місце: хоч куди пісню
+    /// переставили, мітка та сама. Пісні з файла мають мітку свого місця у
+    /// файлі, нові — від `freshMark`. Звідси видно і куди переїхала кожна
+    /// пісня за правку (`moves(since:)`), і куди вона повернеться, якщо
+    /// правки відкинути (`movesToSaved`). Потрібно Плану й «Історії»:
+    /// вони тримають пісню номером (див. `SongMoves`).
+    public private(set) var songMarks: [Int] = []
+    /// Мітки частин кожної пісні — за тим самим правилом.
+    public private(set) var partMarks: [[Int]] = []
+    /// Мітки на мить останнього збереження (чи відкриття) — тобто файл.
+    private var savedMarks = Marks(songs: [], parts: [])
+    /// Перша мітка новонародженої пісні чи частини: вища за будь-яке місце у файлі.
+    public static let freshMark = 1 << 30
+    private var nextMark = SongBookEditor.freshMark
+
+    /// Знімок міток — щоб після правки спитати, що куди переїхало.
+    public struct Marks: Equatable, Sendable {
+        let songs: [Int]
+        let parts: [[Int]]
+    }
+
+    public var marks: Marks { Marks(songs: songMarks, parts: partMarks) }
+
+    /// Куди переїхали пісні й частини від знімка `before`; `nil` — усе на місцях.
+    public func moves(since before: Marks) -> SongMoves? {
+        SongMoves.between(before, marks)
+    }
+
+    /// Куди повернуться посилання, якщо незбережені правки відкинути і
+    /// збірник знову стане таким, як у файлі: пісні з файла — на свої місця,
+    /// нових пісень і частин не стане. `nil` — повертати нічого.
+    public var movesToSaved: SongMoves? {
+        SongMoves.between(marks, savedMarks)
+    }
+
+    private func newMark() -> Int {
+        defer { nextMark += 1 }
+        return nextMark
+    }
+
+    /// Мітки = місця у файлі: на відкритті й після збереження.
+    private func settleMarks() {
+        songMarks = Array(book.songs.indices)
+        partMarks = book.songs.map { Array($0.parts.indices) }
+        savedMarks = marks
+    }
+
+    /// Пісні з текстового файла (5.3.8.4) уже лягли в `imported`: у кінець —
+    /// і старі пісні на своїх місцях, чи замість усіх — і старих не стало.
+    public func takeImported(_ imported: SongBook, replacing: Bool) {
+        let keep = replacing ? 0 : min(songMarks.count, imported.songs.count)
+        songMarks = Array(songMarks.prefix(keep)) + imported.songs.dropFirst(keep).map { _ in newMark() }
+        partMarks = Array(partMarks.prefix(keep)) + imported.songs.dropFirst(keep).map { $0.parts.map { _ in newMark() } }
+        book = imported
+        touch()
+    }
+
+    /// Частини пісні змінили як цілість (правка атрибутів разом із текстом):
+    /// котра стала котрою — не відомо, тож тримаємося місць. Зайві мітки
+    /// відпадають, новим частинам — нові.
+    private func fitPartMarks(in songIndex: Int) {
+        guard partMarks.indices.contains(songIndex), book.songs.indices.contains(songIndex) else { return }
+        let count = book.songs[songIndex].parts.count
+        var current = partMarks[songIndex]
+        if current.count > count { current.removeLast(current.count - count) }
+        while current.count < count { current.append(newMark()) }
+        partMarks[songIndex] = current
     }
 
     public convenience init(fileAt url: URL) throws {
@@ -227,6 +299,7 @@ public final class SongBookEditor {
         let target = try SongBookJSON.save(book, near: destination)
         url = target
         isModified = false
+        settleMarks()
         return target
     }
 
@@ -313,6 +386,8 @@ public final class SongBookEditor {
         var inserted = song
         inserted.index = target
         book.songs.insert(inserted, at: target)
+        songMarks.insert(newMark(), at: target)
+        partMarks.insert(inserted.parts.map { _ in newMark() }, at: target)
         // Усе, що стояло починаючи з цієї позиції, зсунулося на одиницю —
         // посилання в групах зобов'язані зсунутися разом із піснями.
         remapGroups { $0 < target ? $0 : $0 + 1 }
@@ -329,6 +404,8 @@ public final class SongBookEditor {
     public func removeSong(at index: Int) {
         guard book.songs.indices.contains(index) else { return }
         book.songs.remove(at: index)
+        songMarks.remove(at: index)
+        partMarks.remove(at: index)
         // «Внимание! Песня будет удалена из всех групп.» — повідомлення оригіналу.
         for position in book.groups.indices {
             book.groups[position].songIndices.removeAll { $0 == index }
@@ -351,6 +428,7 @@ public final class SongBookEditor {
         mutate(&book.songs[index])
         book.songs[index].index = index
         renumberParts(in: index)
+        fitPartMarks(in: index)
         touch()
     }
 
@@ -374,6 +452,8 @@ public final class SongBookEditor {
 
         let song = book.songs.remove(at: index)
         book.songs.insert(song, at: target)
+        songMarks.insert(songMarks.remove(at: index), at: target)
+        partMarks.insert(partMarks.remove(at: index), at: target)
         remapGroups { old in
             if old == index { return target }
             if index < target { return (old > index && old <= target) ? old - 1 : old }
@@ -419,6 +499,8 @@ public final class SongBookEditor {
         }
 
         book.songs = sorted.map { book.songs[$0] }
+        songMarks = sorted.map { songMarks[$0] }
+        partMarks = sorted.map { partMarks[$0] }
         var mapping: [Int: Int] = [:]
         for (newIndex, oldIndex) in sorted.enumerated() { mapping[oldIndex] = newIndex }
         remapGroups { mapping[$0] ?? $0 }
@@ -462,6 +544,7 @@ public final class SongBookEditor {
         var inserted = part
         inserted.index = target
         book.songs[songIndex].parts.insert(inserted, at: target)
+        partMarks[songIndex].insert(newMark(), at: target)
         renumberParts(in: songIndex)
         touch()
         return target
@@ -471,6 +554,7 @@ public final class SongBookEditor {
         guard book.songs.indices.contains(songIndex),
               book.songs[songIndex].parts.indices.contains(partIndex) else { return }
         book.songs[songIndex].parts.remove(at: partIndex)
+        partMarks[songIndex].remove(at: partIndex)
         renumberParts(in: songIndex)
         touch()
     }
@@ -490,6 +574,7 @@ public final class SongBookEditor {
         guard book.songs[songIndex].parts.indices.contains(partIndex),
               book.songs[songIndex].parts.indices.contains(target) else { return nil }
         book.songs[songIndex].parts.swapAt(partIndex, target)
+        partMarks[songIndex].swapAt(partIndex, target)
         renumberParts(in: songIndex)
         touch()
         return target
@@ -565,19 +650,24 @@ public final class SongBookEditor {
         let refrain = parts[refrainIndex]
 
         var rebuilt: [SongPart] = []
+        var rebuiltMarks: [Int] = []
+        let oldMarks = partMarks[songIndex]
         var inserted = 0
         for (position, part) in parts.enumerated() {
             rebuilt.append(part)
+            rebuiltMarks.append(oldMarks.indices.contains(position) ? oldMarks[position] : newMark())
             guard Self.isVerse(part, palette: palette) else { continue }
             // Якщо приспів і так стоїть наступним, другий примірник не потрібен.
             let next = position + 1
             if next < parts.count, Self.isSameRefrain(parts[next], refrain) { continue }
             rebuilt.append(refrain)
+            rebuiltMarks.append(newMark())
             inserted += 1
         }
         guard inserted > 0 else { return 0 }
 
         book.songs[songIndex].parts = rebuilt
+        partMarks[songIndex] = rebuiltMarks
         renumberParts(in: songIndex)
         touch()
         return inserted

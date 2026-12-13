@@ -171,6 +171,8 @@ public final class TabletActivity extends Activity implements Shell.Host, HallPa
     // Пісні: увесь пісенник тримаємо тут і відбираємо без мережі.
     private JSONArray songs = new JSONArray();
     private String songsBook = "", songsBookTitle = "";
+    /// Відбиток списку пісень, що стоїть у переліку (`revision` від програми).
+    private String songsList = "";
     private String songFilter = "";
     /// Перелік пісень уже приходив: доти під пошуком «Завантажую…», а не «порожньо».
     private boolean songsLoaded;
@@ -792,7 +794,10 @@ public final class TabletActivity extends Activity implements Shell.Host, HallPa
                 bible.follow(s.biblePosition, s.bibleChapter, s.bibleVerses);
                 break;
             case SONGS:
-                if (!s.songBook.equals(songsBook)) loadSongs();
+                // Інший пісенник — чи в тому самому змінився список пісень (додали, прибрали,
+                // переставили, перейменували на комп'ютері): перечитати, інакше номер зі
+                // старого переліку вибрав би чужу пісню.
+                if (!s.songBook.equals(songsBook) || !s.songList.equals(songsList)) loadSongs();
                 // Пісню перемкнули не звідси: у переліку теж має бути видно,
                 // на якій стоїть програма.
                 else if (!s.songTitle.equals(shownSongTitle)) {
@@ -1121,6 +1126,7 @@ public final class TabletActivity extends Activity implements Shell.Host, HallPa
             songs = json.optJSONArray("songs");
             if (songs == null) songs = new JSONArray();
             songsBook = json.optString("book", "");
+            songsList = json.optString("revision", "");
             songsLoaded = true;
             fillSongs();
             read("/api/songs/books", books -> {

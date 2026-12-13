@@ -127,6 +127,8 @@ public sealed class SongBookTabs : Control
     double _offset;
     string _current = "", _placeholder = "";
     public int TabCount => _tabs.Count;
+    /// Довгі назви вкладок — перевіркам (titlesForCheck на Mac).
+    public IReadOnlyList<string> TitlesForCheck => _tabs.Select(t => t.Long).ToList();
 
     public SongBookTabs() { ClipToBounds = true; Palette.Changed += InvalidateVisual; }
 
